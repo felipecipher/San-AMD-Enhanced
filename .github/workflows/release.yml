@@ -1,0 +1,297 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version without leading v (e.g. 1.0.0)'
+        required: true
+        default: '1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Windows x64 Release
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        shell: pwsh
+        run: |
+          if ("${{ github.ref }}" -like "refs/tags/*") {
+            $ver = "${{ github.ref_name }}".TrimStart('v')
+          } else {
+            $ver = "${{ inputs.version }}".TrimStart('v')
+          }
+          if ([string]::IsNullOrWhiteSpace($ver)) { throw "Empty release version" }
+          "APP_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Resolved APP_VERSION=$ver"
+
+      - name: Setup MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify Windows SDK dxc.exe
+        shell: pwsh
+        run: |
+          $dxc = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter "dxc.exe" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\dxc\.exe$' } |
+            Sort-Object FullName |
+            Select-Object -Last 1
+          if (-not $dxc) { throw "dxc.exe (x64) not found in Windows Kits 10" }
+          Write-Host "Using dxc.exe: $($dxc.FullName)"
+          "DXC=$($dxc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Run library unit tests
+        shell: pwsh
+        run: |
+          cargo test -p larp-gpu --lib
+          cargo test -p larp-hle --lib
+          cargo test -p larp-shader --lib
+
+      - name: Build larp.exe and replacement shaders
+        shell: pwsh
+        run: |
+          cargo build --release -p larp
+
+      - name: Compile SanLauncher.exe and stage binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = "stage"
+          New-Item -ItemType Directory -Force -Path `
+            "$stage\bin\D3D12", `
+            "$stage\bin\fsr", `
+            "$stage\bin\shader-replace", `
+            "$stage\cache", `
+            "$stage\data", `
+            "dist" | Out-Null
+
+          $fw = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319"
+          $csc = "$fw\csc.exe"
+          $wpf = "$fw\WPF"
+          & $csc /nologo /target:winexe /platform:x64 /optimize+ /warnaserror /utf8output `
+            /win32icon:"launcher\app.ico" `
+            /out:"$stage\SanLauncher.exe" `
+            /r:System.dll /r:System.Core.dll /r:"$fw\System.Drawing.dll" /r:System.Windows.Forms.dll `
+            /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll /r:System.Web.Extensions.dll `
+            /r:"$wpf\WindowsBase.dll" /r:"$wpf\PresentationCore.dll" /r:"$wpf\PresentationFramework.dll" /r:System.Xaml.dll `
+            "launcher\SanLauncher.cs"
+          if ($LASTEXITCODE -ne 0) { throw "csc.exe failed with exit code $LASTEXITCODE" }
+
+          Copy-Item "target\release\larp.exe" "$stage\bin\larp.exe" -Force
+          Copy-Item "target\shader-replace\*" "$stage\bin\shader-replace\" -Recurse -Force
+          Copy-Item "README.md" "$stage\README.md" -Force
+          Copy-Item "LICENSE" "$stage\LICENSE" -Force
+
+      - name: Fetch and stage runtime DLLs (Agility SDK, SDL3, FSR 4)
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ghHeaders = @{
+            "User-Agent" = "San-AMD-Enhanced-CI"
+            "Accept"     = "application/vnd.github+json"
+          }
+          if ($env:GITHUB_TOKEN) {
+            $ghHeaders["Authorization"] = "Bearer $env:GITHUB_TOKEN"
+          }
+
+          # 1. Microsoft D3D12 Agility SDK 1.620.2 (matches apps/larp/src/agility.rs)
+          $d3dZip = "$env:RUNNER_TEMP\d3d12.zip"
+          $d3dOut = "$env:RUNNER_TEMP\d3d12"
+          Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/Microsoft.Direct3D.D3D12/1.620.2" -OutFile $d3dZip
+          Expand-Archive -Path $d3dZip -DestinationPath $d3dOut -Force
+          Copy-Item "$d3dOut\build\native\bin\x64\D3D12Core.dll" "stage\bin\D3D12\D3D12Core.dll" -Force
+          Copy-Item "$d3dOut\build\native\bin\x64\d3d12SDKLayers.dll" "stage\bin\D3D12\d3d12SDKLayers.dll" -Force
+          if (Test-Path "$d3dOut\LICENSE.txt") {
+            Copy-Item "$d3dOut\LICENSE.txt" "stage\bin\D3D12\microsoft-d3d12-license.txt" -Force
+          }
+
+          # 2. SDL3.dll (official win32-x64 release archive)
+          $sdlReleases = Invoke-RestMethod -Uri "https://api.github.com/repos/libsdl-org/SDL/releases?per_page=15" -Headers $ghHeaders
+          $sdlRel = $sdlReleases | Where-Object { -not $_.prerelease -and $_.tag_name -match '^release-3\.' } | Select-Object -First 1
+          if (-not $sdlRel) { throw "No stable SDL3 release found" }
+          $sdlAsset = $sdlRel.assets | Where-Object { $_.name -match '^SDL3-.*-win32-x64\.zip$' } | Select-Object -First 1
+          if (-not $sdlAsset) { throw "No SDL3 win32-x64.zip asset found in $($sdlRel.tag_name)" }
+          $sdlZip = "$env:RUNNER_TEMP\sdl3.zip"
+          $sdlOut = "$env:RUNNER_TEMP\sdl3"
+          Invoke-WebRequest -Uri $sdlAsset.browser_download_url -OutFile $sdlZip
+          Expand-Archive -Path $sdlZip -DestinationPath $sdlOut -Force
+          $sdlDll = Get-ChildItem -Path $sdlOut -Recurse -Filter "SDL3.dll" | Select-Object -First 1
+          if (-not $sdlDll) { throw "SDL3.dll missing in downloaded archive" }
+          Copy-Item $sdlDll.FullName "stage\bin\SDL3.dll" -Force
+          $sdlLic = Get-ChildItem -Path $sdlOut -Recurse -Filter "LICENSE*.txt" | Select-Object -First 1
+          if ($sdlLic) {
+            Copy-Item $sdlLic.FullName "stage\bin\SDL3-LICENSE.txt" -Force
+          }
+
+          # 3. AMD FidelityFX / FSR 4 signed DLLs + license
+          $ffxReleases = Invoke-RestMethod -Uri "https://api.github.com/repos/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases?per_page=10" -Headers $ghHeaders
+          $ffxRel = $ffxReleases | Where-Object { -not $_.prerelease -and $_.tag_name -match '^v?2\.' } | Select-Object -First 1
+          if (-not $ffxRel) { $ffxRel = $ffxReleases | Where-Object { -not $_.prerelease } | Select-Object -First 1 }
+          if (-not $ffxRel) { throw "No FidelityFX SDK release found" }
+          $ffxTag = $ffxRel.tag_name
+          $rawBase = "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/$ffxTag/Kits/FidelityFX"
+          $ffxDirectOk = $true
+          foreach ($dllName in @(
+            "amd_fidelityfx_loader_dx12.dll",
+            "amd_fidelityfx_upscaler_dx12.dll",
+            "amd_fidelityfx_framegeneration_dx12.dll"
+          )) {
+            try {
+              Invoke-WebRequest -Uri "$rawBase/signedbin/$dllName" -OutFile "stage\bin\fsr\$dllName"
+            } catch {
+              $ffxDirectOk = $false
+              break
+            }
+          }
+          if ($ffxDirectOk) {
+            try {
+              Invoke-WebRequest -Uri "$rawBase/docs/license.md" -OutFile "stage\bin\fsr\FidelityFX-LICENSE.md"
+            } catch {}
+          } else {
+            $ffxOut = "$env:RUNNER_TEMP\ffx"
+            New-Item -ItemType Directory -Force -Path $ffxOut | Out-Null
+            $ffxAssets = @($ffxRel.assets | Where-Object { $_.name -match '\.zip$' })
+            foreach ($asset in $ffxAssets) {
+              $ffxZip = "$env:RUNNER_TEMP\$($asset.name)"
+              Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $ffxZip
+              Expand-Archive -Path $ffxZip -DestinationPath $ffxOut -Force
+              $probeLoader = Get-ChildItem -Path $ffxOut -Recurse -Filter "amd_fidelityfx_loader_dx12.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($probeLoader) { break }
+            }
+            $probeLoader = Get-ChildItem -Path $ffxOut -Recurse -Filter "amd_fidelityfx_loader_dx12.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $probeLoader) {
+              $ffxRepoZip = "$env:RUNNER_TEMP\ffx-repo.zip"
+              Invoke-WebRequest -Uri $ffxRel.zipball_url -Headers $ghHeaders -OutFile $ffxRepoZip
+              Expand-Archive -Path $ffxRepoZip -DestinationPath $ffxOut -Force
+            }
+            foreach ($dllName in @(
+              "amd_fidelityfx_loader_dx12.dll",
+              "amd_fidelityfx_upscaler_dx12.dll",
+              "amd_fidelityfx_framegeneration_dx12.dll"
+            )) {
+              $found = Get-ChildItem -Path $ffxOut -Recurse -Filter $dllName |
+                Where-Object { $_.FullName -notmatch 'x86|arm64|Debug' } |
+                Select-Object -First 1
+              if (-not $found) {
+                $found = Get-ChildItem -Path $ffxOut -Recurse -Filter $dllName | Select-Object -First 1
+              }
+              if (-not $found) { throw "Missing required FidelityFX DLL: $dllName" }
+              Copy-Item $found.FullName "stage\bin\fsr\$dllName" -Force
+            }
+            $ffxLic = Get-ChildItem -Path $ffxOut -Recurse -Include "license.md","LICENSE.txt","LICENSE" | Select-Object -First 1
+            if ($ffxLic) {
+              $licDest = if ($ffxLic.Extension -ieq ".md") { "stage\bin\fsr\FidelityFX-LICENSE.md" } else { "stage\bin\fsr\FidelityFX-LICENSE.txt" }
+              Copy-Item $ffxLic.FullName $licDest -Force
+            }
+          }
+
+          # Verify all staged runtime dependencies exist
+          $required = @(
+            "stage\SanLauncher.exe",
+            "stage\bin\larp.exe",
+            "stage\bin\SDL3.dll",
+            "stage\bin\D3D12\D3D12Core.dll",
+            "stage\bin\fsr\amd_fidelityfx_loader_dx12.dll",
+            "stage\bin\fsr\amd_fidelityfx_upscaler_dx12.dll",
+            "stage\bin\fsr\amd_fidelityfx_framegeneration_dx12.dll"
+          )
+          foreach ($req in $required) {
+            if (-not (Test-Path $req)) { throw "Staged file missing: $req" }
+          }
+          $dxilCount = (Get-ChildItem "stage\bin\shader-replace" -Filter "*.dxil").Count
+          if ($dxilCount -eq 0) { throw "No compiled .dxil shader replacements staged" }
+          Write-Host "Staged runtime verified ($dxilCount replacement .dxil shaders)."
+
+      - name: Build Portable ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:APP_VERSION
+          $zipPath = "dist\San-AMD-Enhanced-$ver-Portable.zip"
+          Compress-Archive -Path "stage\*" -DestinationPath $zipPath -CompressionLevel Optimal -Force
+          if (-not (Test-Path $zipPath)) { throw "Failed to create $zipPath" }
+
+      - name: Build Inno Setup Installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $isccCandidates = @(
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          )
+          $iscc = $isccCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          $needsInstall = $true
+          if ($iscc) {
+            $vi = (Get-Item $iscc).VersionInfo
+            Write-Host "Found ISCC version: $($vi.ProductVersion) ($($vi.FileMajorPart).$($vi.FileMinorPart))"
+            if ((($vi.FileMajorPart * 100) + $vi.FileMinorPart) -ge 603) {
+              $needsInstall = $false
+            }
+          }
+          if ($needsInstall) {
+            choco install innosetup -y --no-progress
+            $iscc = $isccCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not $iscc -or -not (Test-Path $iscc)) { throw "ISCC.exe not found" }
+          $ver = $env:APP_VERSION
+          & $iscc "/DMyAppVersion=$ver" "installer\setup.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed with exit code $LASTEXITCODE" }
+          $setupExe = "dist\San-AMD-Enhanced-$ver-Setup.exe"
+          if (-not (Test-Path $setupExe)) { throw "Expected installer not produced: $setupExe" }
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:APP_VERSION
+          $assets = @(
+            "dist\San-AMD-Enhanced-$ver-Setup.exe",
+            "dist\San-AMD-Enhanced-$ver-Portable.zip"
+          )
+          $lines = foreach ($f in $assets) {
+            if (-not (Test-Path $f)) { throw "Missing release asset for checksum: $f" }
+            $hash = (Get-FileHash -Path $f -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $(Split-Path $f -Leaf)"
+          }
+          [System.IO.File]::WriteAllLines("$PWD\dist\SHA256SUMS.txt", $lines, (New-Object System.Text.UTF8Encoding($false)))
+          Get-Content "dist\SHA256SUMS.txt"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: San-AMD-Enhanced-${{ env.APP_VERSION }}
+          path: |
+            dist/San-AMD-Enhanced-${{ env.APP_VERSION }}-Setup.exe
+            dist/San-AMD-Enhanced-${{ env.APP_VERSION }}-Portable.zip
+            dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/San-AMD-Enhanced-${{ env.APP_VERSION }}-Setup.exe
+            dist/San-AMD-Enhanced-${{ env.APP_VERSION }}-Portable.zip
+            dist/SHA256SUMS.txt
