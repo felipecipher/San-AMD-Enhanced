@@ -40,6 +40,9 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.1"
+          targets: x86_64-pc-windows-msvc
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
@@ -58,9 +61,11 @@ jobs:
       - name: Run library unit tests
         shell: pwsh
         run: |
-          cargo test -p larp-gpu --lib
-          cargo test -p larp-hle --lib
-          cargo test -p larp-shader --lib
+          $ErrorActionPreference = 'Stop'
+          foreach ($pkg in @("larp-gpu", "larp-hle", "larp-shader")) {
+            cargo test -p $pkg --lib
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: Build larp.exe and replacement shaders
         shell: pwsh
