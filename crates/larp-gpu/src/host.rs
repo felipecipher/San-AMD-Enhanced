@@ -3201,9 +3201,20 @@ fn record_twin_copy(
 /// without, the program of each of the title's draws and dispatches
 /// ([`HostList::note_program`]), so the report of either names the programs
 /// the card stood in.
+fn parse_dred_env(val: Option<&std::ffi::OsStr>) -> bool {
+    let Some(v) = val else { return false };
+    let s = v.to_string_lossy();
+    let t = s.trim();
+    !t.is_empty()
+        && t != "0"
+        && !t.eq_ignore_ascii_case("false")
+        && !t.eq_ignore_ascii_case("off")
+        && !t.eq_ignore_ascii_case("no")
+}
+
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_D3D12_DRED").is_some())
+    *ON.get_or_init(|| parse_dred_env(std::env::var_os("LARP_D3D12_DRED").as_deref()))
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -10673,13 +10684,11 @@ impl Host {
         }
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let card = self.card_before(runs, flown);
-        // Where the card's compare list goes: on RDNA 2 it is sent in an ExecuteCommandLists call
-        // of its own (below). Promoted to COPY_DEST by an earlier list of the same call, a buffer
-        // it reads as a root SRV is in an invalid state (debug layer id 538), which removes the
-        // device on RDNA 2 right after entering the world (MrEikka/jaxe v2026.12.06.14, GPL-3.0).
-        let check_at = crate::amdgen::is_rdna2()
-            .then(|| card.as_ref().and_then(|c| c.check.as_ref()).map(|_| lists.len()))
-            .flatten();
+        // Where the card's compare list goes: sent in an ExecuteCommandLists call of its own
+        // (below). Promoted to COPY_DEST by an earlier list of the same call, a buffer it reads
+        // as a root SRV is in an invalid state (debug layer id 538), which removes the device and
+        // can hard-hang AMD GPUs with 0x887A0006 (ReVIctory PR #19; MrEikka/jaxe v2026.12.06.14, GPL-3.0).
+        let check_at = card.as_ref().and_then(|c| c.check.as_ref()).map(|_| lists.len());
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
@@ -10778,11 +10787,16 @@ impl Host {
         // Diagnostics: each list on its own, timed (`LARP_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
         let groups: Vec<&[Option<ID3D12CommandList>]> = if timing() {
-            firsts
+            let end = check_at.filter(|&at| at > 0).unwrap_or(lists.len());
+            let mut g: Vec<&[Option<ID3D12CommandList>]> = firsts
                 .iter()
-                .zip(firsts.iter().skip(1).chain([&lists.len()]))
+                .zip(firsts.iter().skip(1).chain([&end]))
                 .map(|(&a, &b)| &lists[a..b])
-                .collect()
+                .collect();
+            if end < lists.len() {
+                g.push(&lists[end..]);
+            }
+            g
         } else if let Some(at) = check_at
             && at > 0
         {
@@ -10790,7 +10804,7 @@ impl Host {
         } else {
             vec![&lists[..]]
         };
-        // The compare list in a call of its own on RDNA 2 (see `check_at`).
+        // The compare list in a call of its own (see `check_at`).
         #[cfg(not(feature = "diagnostics"))]
         let (groups_buf, groups_len): ([&[Option<ID3D12CommandList>]; 2], usize) = if let Some(at) = check_at
             && at > 0
@@ -10827,7 +10841,7 @@ impl Host {
                         // and nothing said which lists were on the card.
                         #[cfg(feature = "diagnostics")]
                         if WaitForSingleObject(self.event, 5000) == windows::Win32::Foundation::WAIT_TIMEOUT {
-                            let held = if timing() { &runs[i..=i] } else { &runs[..] };
+                            let held = if timing() && i < runs.len() { &runs[i..=i] } else { &runs[..] };
                             tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
                             for (n, run) in held.iter().enumerate() {
                                 let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -10860,7 +10874,7 @@ impl Host {
             // of copies in the card's memory, with the last): every
             // command's time on the card goes to the sums by pipeline.
             #[cfg(feature = "diagnostics")]
-            if timing() {
+            if timing() && i < runs.len() {
                 // SAFETY: a plain query.
                 let frequency = unsafe { self.queues[crate::queues::GRAPHICS].GetTimestampFrequency() }.unwrap_or(1);
                 let mut timed = 0.0;
@@ -15693,4 +15707,18 @@ fn swap_buffers_default_to_two_without_fg_and_three_with_fg() {
     assert_eq!(resolve_swap_buffers(None, true), 3);
     assert_eq!(resolve_swap_buffers(Some(4), false), 4);
     assert_eq!(resolve_swap_buffers(Some(2), true), 2);
+}
+
+#[cfg(test)]
+#[test]
+fn dred_env_disables_on_zero_false_and_empty() {
+    use std::ffi::OsStr;
+    assert!(!parse_dred_env(None));
+    assert!(!parse_dred_env(Some(OsStr::new(""))));
+    assert!(!parse_dred_env(Some(OsStr::new("0"))));
+    assert!(!parse_dred_env(Some(OsStr::new("false"))));
+    assert!(!parse_dred_env(Some(OsStr::new("FALSE"))));
+    assert!(!parse_dred_env(Some(OsStr::new("off"))));
+    assert!(parse_dred_env(Some(OsStr::new("1"))));
+    assert!(parse_dred_env(Some(OsStr::new("true"))));
 }

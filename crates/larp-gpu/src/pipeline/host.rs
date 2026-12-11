@@ -1327,6 +1327,36 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        // Share one ID3D12RootSignature per distinct serialized blob (`LARP_ROOT_SHARE`,
+        // ported from bandaid): switching between pipelines with the same root layout
+        // keeps `draw::State::host_roots` matched and skips re-binding both the root
+        // signature and unchanged `Sent` root arguments.
+        if crate::perf_flags::root_share() {
+            type RootMap = std::collections::HashMap<(usize, Vec<u8>), ID3D12RootSignature>;
+            static SHARED: std::sync::Mutex<Option<RootMap>> = std::sync::Mutex::new(None);
+            static ROOT_SHARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            static ROOT_DISTINCT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+            let dev_key = windows::core::Interface::as_raw(device) as usize;
+            let key = (dev_key, bytes.to_vec());
+            let mut guard = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+            let shared = guard.get_or_insert_with(Default::default);
+            if let Some(root) = shared.get(&key) {
+                ROOT_SHARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok((root.clone(), key.1));
+            }
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+            shared.insert((dev_key, key.1.clone()), root.clone());
+            let n = ROOT_DISTINCT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n.is_power_of_two() && n >= 64 {
+                tracing::info!(
+                    distinct = n,
+                    shared = ROOT_SHARED.load(std::sync::atomic::Ordering::Relaxed),
+                    "host root signatures: one object per distinct blob (LARP_ROOT_SHARE)"
+                );
+            }
+            return Ok((root, key.1));
+        }
         Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
     }
 }

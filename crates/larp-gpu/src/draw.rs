@@ -39,7 +39,7 @@ enum Root {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct VertexView {
     address: u64,
     size: u32,
@@ -47,7 +47,7 @@ pub(crate) struct VertexView {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct IndexView {
     address: u64,
     size: u32,
@@ -429,6 +429,8 @@ pub(crate) struct State {
     views: Views,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
+    /// `LARP_BIND_FAST`: the pipelines the host list was already told of.
+    noted: crate::bindfast::Noted,
     /// Graphics, compute.
     host_roots: [usize; 2],
     /// The root arguments the host list has under those root signatures.
@@ -494,6 +496,9 @@ pub(crate) struct State {
     scratch: Scratch,
     /// Host copies the list's draws found by address ([`Memo`]).
     memo: Memo,
+    /// The refreshes the list's draws asked for under its refresh key (`LARP_DRAW_DEDUP`,
+    /// [`RefreshCache`]).
+    refreshes: RefreshCache,
     /// What the host list's vertex buffers and its index buffer were recorded
     /// from ([`InputKey`]); none: the next draw that reads them records them.
     input_vertex: Option<InputKey>,
@@ -566,6 +571,79 @@ impl Asker {
             Asker::Indirect => "indirect arguments or count",
             Asker::TableView => "a table's buffer view",
         }
+    }
+}
+
+/// Slots of a [`RefreshCache`].
+const REFRESH_SLOTS: usize = 64;
+
+/// `LARP_DRAW_DEDUP` (ported from larp-dilih / PR #272): the refreshes of copies that are not
+/// `only_held` a list's draws asked for under the list's [`HostList::refresh_key`], one per slot
+/// by hash. While the key stands, a hit is already in the list's `refreshed` set, so
+/// [`HostList::defer_refresh`] would do nothing: skipping avoids taking the list's lock and
+/// querying its hash set on repeated binds.
+struct RefreshCache {
+    key: (u64, u64),
+    slots: [(usize, u64, u64); REFRESH_SLOTS],
+}
+
+impl Default for RefreshCache {
+    fn default() -> Self {
+        Self { key: (u64::MAX, u64::MAX), slots: [(0, 0, 0); REFRESH_SLOTS] }
+    }
+}
+
+impl RefreshCache {
+    #[inline]
+    fn clear(&mut self) {
+        self.key = (u64::MAX, u64::MAX);
+        self.slots.fill((0, 0, 0));
+    }
+
+    #[inline]
+    fn slot(ptr: usize, address: u64, tag: u64) -> usize {
+        let h = (ptr as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ address.rotate_left(17) ^ tag.rotate_left(37);
+        ((h ^ (h >> 32)) as usize) & (REFRESH_SLOTS - 1)
+    }
+
+    /// Whether `(ptr, address, tag)` was asked under `key` already; noted if not.
+    #[inline]
+    fn hit_or_record(&mut self, key: (u64, u64), ptr: usize, address: u64, tag: u64) -> bool {
+        if self.key != key {
+            self.key = key;
+            self.slots.fill((0, 0, 0));
+        }
+        let entry = (ptr, address, tag);
+        let slot = &mut self.slots[Self::slot(ptr, address, tag)];
+        if *slot == entry {
+            return true;
+        }
+        *slot = entry;
+        false
+    }
+
+    /// [`crate::shadow::Shadow::refresh`], skipped when asked already under the list's key.
+    #[inline]
+    fn refresh(&mut self, list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, len: u64, ask: Ask) {
+        if crate::perf_flags::draw_dedup() && !shadow.only_held() {
+            let clamped = len.min(shadow.left(address));
+            if self.hit_or_record(list.refresh_key(), std::sync::Arc::as_ptr(shadow) as usize, address, clamped) {
+                return;
+            }
+        }
+        shadow.refresh(list, address, len, ask);
+    }
+
+    /// [`crate::shadow::Shadow::refresh_exact`], skipped when asked already under the list's key.
+    #[inline]
+    fn refresh_exact(&mut self, list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, len: u64, ask: Ask) {
+        if crate::perf_flags::draw_dedup() && !shadow.only_held() {
+            let clamped = len.min(shadow.left(address));
+            if self.hit_or_record(list.refresh_key(), std::sync::Arc::as_ptr(shadow) as usize, address, clamped | 1 << 63) {
+                return;
+            }
+        }
+        shadow.refresh_exact(list, address, len, ask);
     }
 }
 
@@ -830,6 +908,7 @@ impl State {
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
         self.memo.clear();
+        self.refreshes.clear();
         self.input_vertex = None;
         self.input_index = None;
         self.input_copies.clear();
@@ -1686,6 +1765,21 @@ struct Picked {
     entry: Option<u32>,
 }
 
+impl Picked {
+    /// (`LARP_PICKS_SAME`) The same entry, watched range and copy span:
+    /// [`Picks`]' maps need no teardown and re-insertion.
+    #[inline]
+    fn same(&self, other: &Picked) -> bool {
+        self.entry == other.entry
+            && self.watch == other.watch
+            && match (&self.copy, &other.copy) {
+                (None, None) => true,
+                (Some((a, af, at)), Some((b, bf, bt))) => (af, at) == (bf, bt) && std::sync::Arc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
+}
+
 /// The pass's slots of one host heap, with what names the ones to look at
 /// again: a release by the entry of the view it ends, a change of host
 /// copies by the memory it is told for.
@@ -1863,7 +1957,7 @@ pub(crate) fn dispatched() -> u64 {
 /// (cut at their buffer's end).
 ///
 /// `size`: what the engine's setter stored for the view (0: nothing).
-fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Option<u64> {
+fn root_view(list: &HostList, memo: &mut Memo, refreshes: &mut RefreshCache, address: u64, size: u64) -> Option<u64> {
     // A root view at a null address: a buffer of zeros, what a null view
     // reads, and no copy of the memory from 0 on.
     if crate::shadow::in_null_page(address) {
@@ -1875,13 +1969,13 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
     // Who asks: with the engine's size, it is what the reader may read.
     let ask = if size != 0 { Ask::sized(Who::RootCbv, size) } else { Ask::sizeless(Who::RootCbv) };
     if gpu % 256 == 0 {
-        shadow.refresh(list, address, len, ask);
+        refreshes.refresh(list, &shadow, address, len, ask);
         return Some(gpu);
     }
     // Memory the GPU owns: from its host copy, on the card where the list
     // stands.
     if shadow.owned() {
-        shadow.refresh(list, address, len, ask);
+        refreshes.refresh(list, &shadow, address, len, ask);
         if let Some(gpu) = list.card_constants(&shadow, address, len) {
             crate::host::CARD_CONSTANTS[6].fetch_add(1, Ordering::Relaxed);
             return Some(gpu);
@@ -1995,7 +2089,14 @@ fn view_bias(
 /// that many bytes, copied whole at submission with nothing asked of the
 /// guards (`Shadow::refresh_exact`); without one `len` bytes from there,
 /// as root views always were. Counted either way (diagnostics).
-fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, size: u64, len: u64) {
+fn refresh_root_srv(
+    list: &HostList,
+    refreshes: &mut RefreshCache,
+    shadow: &std::sync::Arc<crate::shadow::Shadow>,
+    address: u64,
+    size: u64,
+    len: u64,
+) {
     let left = shadow.left(address);
     if size != 0 {
         let len = size.min(left);
@@ -2004,12 +2105,12 @@ fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shad
             crate::rootsize::used(false, address, size, len, left);
             crate::finals::view_bound(address as usize, len as usize);
         }
-        shadow.refresh_exact(list, address, len, Ask::sized(Who::RootSrvSized, size));
+        refreshes.refresh_exact(list, shadow, address, len, Ask::sized(Who::RootSrvSized, size));
         return;
     }
     #[cfg(feature = "diagnostics")]
     crate::rootsize::used(false, address, size, len, left);
-    shadow.refresh(list, address, len, Ask::sizeless(Who::RootSrv));
+    refreshes.refresh(list, shadow, address, len, Ask::sizeless(Who::RootSrv));
 }
 
 /// Binds host address `gpu` as the root SRV at `param`, or with none the
@@ -2135,17 +2236,30 @@ impl Sent {
             add(N::RootConstantsSame, 1);
             return;
         }
-        had.kind = Arg::Constants as u8;
-        had.words.clear();
-        had.words.extend_from_slice(values);
+        // `LARP_DRAW_DEDUP`: over constants of the same count, send only the sub-slice from
+        // the first word that changed to the last that changed.
+        let (first, count) = if crate::perf_flags::draw_dedup()
+            && had.kind == Arg::Constants as u8
+            && had.words.len() == values.len()
+        {
+            let first = had.words.iter().zip(values).position(|(a, b)| a != b).unwrap_or(0);
+            let last = had.words.iter().zip(values).rposition(|(a, b)| a != b).unwrap_or(first);
+            had.words[first..=last].copy_from_slice(&values[first..=last]);
+            (first, last + 1 - first)
+        } else {
+            had.kind = Arg::Constants as u8;
+            had.words.clear();
+            had.words.extend_from_slice(values);
+            (0, values.len())
+        };
         add(N::RootConstants, 1);
-        let (l, count) = (&list.list, values.len() as u32);
-        // SAFETY: the caller's.
+        let (l, words) = (&list.list, values[first..first + count].as_ptr().cast());
+        // SAFETY: the caller's; `first..first + count` lies within `values`.
         unsafe {
             if compute {
-                l.SetComputeRoot32BitConstants(param, count, values.as_ptr().cast(), 0);
+                l.SetComputeRoot32BitConstants(param, count as u32, words, first as u32);
             } else {
-                l.SetGraphicsRoot32BitConstants(param, count, values.as_ptr().cast(), 0);
+                l.SetGraphicsRoot32BitConstants(param, count as u32, words, first as u32);
             }
         }
     }
@@ -2254,6 +2368,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             views,
             host_pipeline,
+            noted,
             host_roots,
             sent: _,
             host_heaps,
@@ -2274,6 +2389,7 @@ impl State {
             part,
             scratch,
             memo,
+            refreshes,
             input_vertex,
             input_index,
             input_copies,
@@ -2316,6 +2432,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         views.reuse();
         *host_pipeline = 0;
+        let _ = noted;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
         *heap_tables = [(0, [0; 2], 0); 2];
@@ -2344,6 +2461,7 @@ impl State {
         *part = 0;
         scratch.clear();
         memo.clear();
+        refreshes.clear();
         *input_vertex = None;
         *input_index = None;
         input_copies.reuse();
@@ -2387,8 +2505,15 @@ impl State {
     /// The title's topology; console-only ones become host lists (see
     /// [`crate::primitive`]).
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
+        if crate::perf_flags::draw_dedup() && self.topology_set && self.topology == topology {
+            return;
+        }
         self.topology = topology;
         self.topology_set = true;
+        self.emit_topology(list, topology);
+    }
+
+    fn emit_topology(&self, list: &HostList, topology: u32) {
         let host = match topology {
             RECTANGLES => 4,
             TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
@@ -2594,24 +2719,39 @@ impl State {
     }
 
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
-        self.input_vertex = None;
+        let mut changed = !crate::perf_flags::draw_dedup();
         for (i, v) in views.iter().enumerate() {
-            if let Some(slot) = self.vertex.get_mut(start as usize + i) {
+            if let Some(slot) = self.vertex.get_mut(start as usize + i)
+                && *slot != *v
+            {
                 *slot = *v;
+                changed = true;
             }
+        }
+        if changed {
+            self.input_vertex = None;
         }
     }
 
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
-        self.input_vertex = None;
+        let mut changed = !crate::perf_flags::draw_dedup();
         for slot in self.vertex.iter_mut().skip(start as usize).take(count as usize) {
-            *slot = VertexView::default();
+            if *slot != VertexView::default() {
+                *slot = VertexView::default();
+                changed = true;
+            }
+        }
+        if changed {
+            self.input_vertex = None;
         }
     }
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
-        self.input_index = None;
-        self.index = view.copied().unwrap_or_default();
+        let next = view.copied().unwrap_or_default();
+        if !crate::perf_flags::draw_dedup() || self.index != next {
+            self.input_index = None;
+        }
+        self.index = next;
     }
 
     /// Render targets and depth, set on the host list at once.
@@ -2717,28 +2857,56 @@ impl State {
     /// Viewports, scissors, the blend factor and the stencil reference: set
     /// on the host list at once, and kept for [`State::replay`].
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+        let same = |a: &D3D12_VIEWPORT, b: &D3D12_VIEWPORT| {
+            [a.TopLeftX, a.TopLeftY, a.Width, a.Height, a.MinDepth, a.MaxDepth].map(f32::to_bits)
+                == [b.TopLeftX, b.TopLeftY, b.Width, b.Height, b.MinDepth, b.MaxDepth].map(f32::to_bits)
+        };
+        if crate::perf_flags::draw_dedup()
+            && !viewports.is_empty()
+            && self.viewports.len() == viewports.len()
+            && self.viewports.iter().zip(viewports).all(|(a, b)| same(a, b))
+        {
+            return;
+        }
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
         crate::draw::viewports(list, viewports);
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
+        if crate::perf_flags::draw_dedup() && !rects.is_empty() && self.scissors.as_slice() == rects {
+            return;
+        }
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
         crate::draw::scissors(list, rects);
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
+        if crate::perf_flags::draw_dedup()
+            && let (Some(f), Some(had)) = (factor, self.blend)
+            && had.map(f32::to_bits) == f.map(f32::to_bits)
+        {
+            return;
+        }
         self.blend = factor.copied();
         crate::draw::blend_factor(list, factor);
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
+        if crate::perf_flags::draw_dedup() && self.stencil == Some(reference) {
+            return;
+        }
         self.stencil = Some(reference);
         crate::draw::stencil_ref(list, reference);
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
+        if crate::perf_flags::draw_dedup()
+            && self.depth_bounds.is_some_and(|had| had.map(f32::to_bits) == [min, max].map(f32::to_bits))
+        {
+            return;
+        }
         self.depth_bounds = Some([min, max]);
         crate::draw::depth_bounds(list, min, max);
     }
@@ -2783,7 +2951,7 @@ impl State {
         self.input_vertex = None;
         self.input_index = None;
         if self.topology_set {
-            self.set_topology(list, self.topology);
+            self.emit_topology(list, self.topology);
         }
         if self.targets_set {
             self.targets_viewed(list);
@@ -2797,8 +2965,7 @@ impl State {
             crate::draw::viewports(list, &self.viewports);
         }
         if !self.scissors.is_empty() {
-            let rects = std::mem::take(&mut self.scissors);
-            self.set_scissors(list, &rects);
+            crate::draw::scissors(list, &self.scissors);
         }
         if let Some(factor) = self.blend {
             crate::draw::blend_factor(list, Some(&factor));
@@ -3036,7 +3203,7 @@ impl State {
                     whole = false;
                     continue;
                 };
-                shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Vertex, u64::from(v.size)));
+                self.refreshes.refresh(list, &shadow, v.address, u64::from(v.size), Ask::sized(Who::Vertex, u64::from(v.size)));
                 *view = D3D12_VERTEX_BUFFER_VIEW {
                     BufferLocation: shadow.gpu(v.address),
                     SizeInBytes: v.size,
@@ -3061,7 +3228,7 @@ impl State {
             let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Index) else {
                 return false;
             };
-            shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Index, u64::from(v.size)));
+            self.refreshes.refresh(list, &shadow, v.address, u64::from(v.size), Ask::sized(Who::Index, u64::from(v.size)));
             let view = D3D12_INDEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
                 SizeInBytes: v.size,
@@ -3200,10 +3367,12 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
-            list.used_pipeline(&p.name);
-            // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
-            list.keep(&p.root);
+            if !crate::perf_flags::bind_fast() || self.noted.first(list.id(), self.host_pipeline, root, &p.name) {
+                list.used_pipeline(&p.name);
+                // The title may release the pipeline before it submits the list.
+                list.keep(&p.pso);
+                list.keep(&p.root);
+            }
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -3397,7 +3566,7 @@ impl State {
                         .upload_view(list, address)
                         .map(|(_, _, gpu, _)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
-                    let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
+                    let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, &mut self.refreshes, address, size)) else {
                         continue;
                     };
                     // SAFETY: an open list; the address is in live memory.
@@ -3479,15 +3648,6 @@ impl State {
             }
             Some(s)
         };
-        let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
-            let len = s.left(a);
-            #[cfg(feature = "diagnostics")]
-            crate::rootsize::used(true, a, 0, len, s.left(a));
-            s.refresh(list, a, len, Ask::sizeless(Who::RootUav));
-            if writes {
-                s.gpu_writes(list, a, len);
-            }
-        };
         let heap = match self.heaps[0] {
             0 => None,
             h => Some(crate::descriptor::heap(h as This)),
@@ -3533,7 +3693,13 @@ impl State {
             }
         };
         if let Some((a, s)) = &shadow {
-            ready(*a, s);
+            let len = s.left(*a);
+            #[cfg(feature = "diagnostics")]
+            crate::rootsize::used(true, *a, 0, len, len);
+            self.refreshes.refresh(list, s, *a, len, Ask::sizeless(Who::RootUav));
+            if writes {
+                s.gpu_writes(list, *a, len);
+            }
         }
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
@@ -3585,7 +3751,7 @@ impl State {
                 null(buffer_null::NO_COPY);
                 return None;
             };
-            refresh_root_srv(list, &s, address, size, s.left(address));
+            refresh_root_srv(list, &mut self.refreshes, &s, address, size, s.left(address));
             // SAFETY: a live buffer.
             let base = unsafe { s.buffer.GetGPUVirtualAddress() };
             (s.gpu(address), s.gpu(address) - base)
@@ -3791,8 +3957,9 @@ impl State {
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+        let same = crate::perf_flags::picks_same();
         for (n, &index) in slots.iter().enumerate() {
-            let _before = picks.take(index);
+            let mut _before = if same { None } else { picks.take(index) };
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
             // look, which may make a copy itself.
@@ -3833,6 +4000,13 @@ impl State {
                 }
                 _ => None,
             };
+            if same {
+                match (picks.slots.get(&index), &now) {
+                    (Some(was), Some(now)) if was.same(now) => continue,
+                    (None, None) => continue,
+                    _ => _before = picks.take(index),
+                }
+            }
             #[cfg(feature = "diagnostics")]
             if let Some((written, seq_then, ended_then)) = swept
                 && let before = &_before
@@ -6795,9 +6969,9 @@ impl State {
             .filter(|_| exempt.is_none())
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
         let (bounded, at) = {
-            args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
+            self.refreshes.refresh(list, &args, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
-                s.refresh(list, *at, 4, Ask::sized(Who::Indirect, 4));
+                self.refreshes.refresh(list, s, *at, 4, Ask::sized(Who::Indirect, 4));
             }
             // The title's own record is executed where it is, in its host
             // copy: an indirect execution as the title made it. By the
@@ -7749,5 +7923,20 @@ mod hud_scissors_reuse_tests {
         map_hud_scissors_into(&mut output, &[], viewport);
         assert!(output.is_empty());
         assert_eq!(output.capacity(), capacity);
+    }
+
+    #[test]
+    fn refresh_cache_dedups_and_forgets_on_a_new_key() {
+        let mut cache = super::RefreshCache::default();
+        let (k1, k2) = ((1, 0), (1, 1));
+        let (ptr, address, len) = (0x1234_5678usize, 0x7FFF_0000u64, 4096u64);
+        assert!(!cache.hit_or_record(k1, ptr, address, len));
+        assert!(cache.hit_or_record(k1, ptr, address, len));
+        assert!(!cache.hit_or_record(k1, ptr, address, len | 1 << 63));
+        assert!(cache.hit_or_record(k1, ptr, address, len | 1 << 63));
+        assert!(!cache.hit_or_record(k2, ptr, address, len));
+        assert!(cache.hit_or_record(k2, ptr, address, len));
+        cache.clear();
+        assert!(!cache.hit_or_record(k2, ptr, address, len));
     }
 }
