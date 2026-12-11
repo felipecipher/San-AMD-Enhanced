@@ -208,6 +208,7 @@ public class SanLauncherWindow : Window
     private bool dredEnabled = true;
     private bool disableWatchdog = false;
     private bool silentAdvisor = false;
+    private bool skipIntro = false;
     private bool autoCheckUpdates = true;
     private bool hardwareGuardrailWarned = false;
     private bool weatherFixSaveBackedUp = false;
@@ -297,6 +298,7 @@ public class SanLauncherWindow : Window
     private ProgressBar pbPlayWarmup;
     private TextBlock lblPlayWarmupStatus;
     private TextBlock lblPlayWarmupEta;
+    private CheckBox chkPlaySkipIntro;
     private long? cachedCacheMb = null;
     private bool cacheScanRunning = false;
 
@@ -2250,6 +2252,32 @@ public class SanLauncherWindow : Window
 
         sp.Children.Add(actions);
 
+        StackPanel skipIntroRow = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(2, 0, 0, 6),
+            ToolTip = "Passes -skipToIIS to skip startup intro videos"
+        };
+        ToolTipService.SetInitialShowDelay(skipIntroRow, 150);
+        chkPlaySkipIntro = MakeSwitch(skipIntro);
+        chkPlaySkipIntro.Checked += delegate { if (!suppressSync) { skipIntro = true; SaveLauncherConfig(); } };
+        chkPlaySkipIntro.Unchecked += delegate { if (!suppressSync) { skipIntro = false; SaveLauncherConfig(); } };
+        skipIntroRow.Children.Add(chkPlaySkipIntro);
+        TextBlock lblSkipIntro = new TextBlock
+        {
+            Text = "Skip Intro Videos",
+            FontSize = 12.5,
+            FontWeight = FontWeights.Medium,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(8, 0, 0, 0),
+            Cursor = Cursors.Hand
+        };
+        lblSkipIntro.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
+        lblSkipIntro.MouseLeftButtonUp += delegate { chkPlaySkipIntro.IsChecked = !(chkPlaySkipIntro.IsChecked == true); };
+        skipIntroRow.Children.Add(lblSkipIntro);
+        sp.Children.Add(skipIntroRow);
+
         // Live Warmup Progress Panel on Play Tab (shown when warmup is active or finished)
         StackPanel playWarmInner = new StackPanel();
         Grid pwHeader = new Grid();
@@ -2811,6 +2839,8 @@ public class SanLauncherWindow : Window
                 { card2.Children.Add(MakeToggleRow("Disable 30s Title Watchdog (LARP_TITLE_WATCHDOG=0)", disableWatchdog, delegate(bool b) { disableWatchdog = b; SaveLauncherConfig(); })); c2Count++; }
                 if (MatchesFilter(filter, "Silence Startup Advisor LARP_NO_ADVISOR", "", ""))
                 { card2.Children.Add(MakeToggleRow("Silence Startup Advisor (LARP_NO_ADVISOR)", silentAdvisor, delegate(bool b) { silentAdvisor = b; SaveLauncherConfig(); })); c2Count++; }
+                if (MatchesFilter(filter, "Skip Intro Videos -skipToIIS", "", ""))
+                { card2.Children.Add(MakeToggleRow("Skip Intro Videos (-skipToIIS)", skipIntro, delegate(bool b) { skipIntro = b; SaveLauncherConfig(); RefreshAll(); })); c2Count++; }
                 if (c2Count > 0) pnlSettingsContent.Children.Add(MakeCard(card2));
 
                 if (!searching) return;
@@ -3135,6 +3165,8 @@ public class SanLauncherWindow : Window
 
             if (chkAutoUpdates != null)
                 chkAutoUpdates.IsChecked = autoCheckUpdates;
+            if (chkPlaySkipIntro != null)
+                chkPlaySkipIntro.IsChecked = skipIntro;
             if (btnCheckUpdate != null)
                 btnCheckUpdate.IsEnabled = !updateCheckRunning && !updateInstallRunning;
             if (btnInstallUpdate != null)
@@ -4451,6 +4483,7 @@ public class SanLauncherWindow : Window
 
         string args = "run --execute \"" + gameExe + "\" --console " + consoleMode;
         if (streamBudget != "Auto") args += " --stream-budget " + streamBudget;
+        if (skipIntro) args += " -- -skipToIIS";
 
         ProcessStartInfo psi = new ProcessStartInfo();
         psi.FileName = larpExe;
@@ -5880,6 +5913,7 @@ public class SanLauncherWindow : Window
                 "dred=" + (dredEnabled ? "1" : "0"),
                 "disable_watchdog=" + (disableWatchdog ? "1" : "0"),
                 "silent_advisor=" + (silentAdvisor ? "1" : "0"),
+                "skip_intro=" + (skipIntro ? "1" : "0"),
                 "auto_check_updates=" + (autoCheckUpdates ? "1" : "0"),
                 "hw_guardrail_warned=" + (hardwareGuardrailWarned ? "1" : "0"),
                 "weather_fix_save_backed_up=" + (weatherFixSaveBackedUp ? "1" : "0")
@@ -5927,6 +5961,7 @@ public class SanLauncherWindow : Window
                 else if (k == "dred") dredEnabled = (v != "0");
                 else if (k == "disable_watchdog") disableWatchdog = (v == "1");
                 else if (k == "silent_advisor") silentAdvisor = (v == "1");
+                else if (k == "skip_intro") skipIntro = (v == "1");
                 else if (k == "auto_check_updates") autoCheckUpdates = (v != "0");
                 else if (k == "hw_guardrail_warned") hardwareGuardrailWarned = (v == "1");
                 else if (k == "weather_fix_save_backed_up") weatherFixSaveBackedUp = (v == "1");
