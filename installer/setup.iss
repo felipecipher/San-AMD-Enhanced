@@ -18,6 +18,7 @@ DisableWelcomePage=yes
 DisableProgramGroupPage=yes
 CloseApplications=yes
 CloseApplicationsFilter=*.exe
+UsePreviousAppDir=yes
 OutputDir=..\dist
 OutputBaseFilename=San-AMD-Enhanced-{#MyAppVersion}-Setup
 Compression=lzma2/max
@@ -46,3 +47,4 @@ Name: "{autodesktop}\San AMD-Enhanced"; Filename: "{app}\SanLauncher.exe"; Tasks
 
 [Run]
 Filename: "{app}\SanLauncher.exe"; Description: "Launch San AMD-Enhanced"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\SanLauncher.exe"; Flags: nowait skipifnotsilent

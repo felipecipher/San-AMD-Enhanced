@@ -75,7 +75,7 @@ pub(crate) fn second(busy_percent: f64, copied_mb: f64, prep_ms: f64) {
     PREP_MS.store((prep_ms as f32).to_bits(), Ordering::Relaxed);
 }
 
-pub(crate) use sampler::frame;
+pub(crate) use sampler::{frame, take_gather_ns};
 
 mod sampler {
     use std::collections::VecDeque;
@@ -283,6 +283,13 @@ mod sampler {
     }
 
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
+    /// Accumulated state/snapshot gather time (nanoseconds) from the last F9 refresh,
+    /// consumed by the next overlay draw for slow-frame breakdown diagnostics.
+    static LAST_GATHER_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    pub(crate) fn take_gather_ns() -> u64 {
+        LAST_GATHER_NS.swap(0, Ordering::Relaxed)
+    }
 
     pub(super) fn lock() -> MutexGuard<'static, Option<Sampler>> {
         SAMPLER.lock().unwrap_or_else(|e| e.into_inner())
@@ -331,6 +338,7 @@ mod sampler {
         if s.refreshed.is_some_and(|at| now.duration_since(at) < REFRESH) {
             return;
         }
+        let gather_start = Instant::now();
         s.refreshed = Some(now);
         s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
         if s.presents.len() > PRESENT_SAMPLES {
@@ -338,6 +346,13 @@ mod sampler {
         }
         let panel = s.panel(now);
         super::super::show_in_corner(panel);
+        let gather_ns = gather_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        if gather_ns > super::super::SLOW_OVERLAY_THRESHOLD_NS {
+            LAST_GATHER_NS.store(0, Ordering::Relaxed);
+            super::super::report_slow_overlay(gather_ns, 0, 0, 0, 0);
+        } else {
+            LAST_GATHER_NS.fetch_add(gather_ns, Ordering::Relaxed);
+        }
     }
 
     fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
@@ -671,7 +686,7 @@ mod sampler {
                 head.push(span(3, "fps", Tone::Dim));
             }
             // The PC and the card: the processor with the process's private
-            // memory in the PC's physical memory and the frame time; the
+            // committed bytes and the frame time; the
             // memory installed with the share of it in use and its use; the
             // card with how busy it was in the frame line's last second and
             // its own memory in use; and the time since the start.
@@ -679,8 +694,9 @@ mod sampler {
             let groups = crate::host::host().and_then(|h| h.video_memory_groups());
             let [busy, copied, prep_ms] =
                 [&BUSY, &COPIED, &PREP_MS].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
+            let commit = crate::host::private_bytes();
             let frame_time = if n > 0 { format!("{:.1} ms", sum / n as f32) } else { "-".to_owned() };
-            rows.push(device(cpu_name(), format!("{:.1} GB  {frame_time}", gb(crate::host::private_resident()))));
+            rows.push(device(cpu_name(), format!("{:.1} GB  {frame_time}", gb(commit))));
             if let Some((load, used, installed)) = ram() {
                 let total = format!("{:.0} GB RAM", gb(installed));
                 rows.push(pair(&total, Tone::Text, format!("{load}%  {:.1} GB", gb(used)), Tone::Value));
@@ -755,13 +771,13 @@ mod sampler {
             if !busy.is_nan() {
                 rows.push(line("GPU", format!("{busy:.0}%  {copied:.0} MB/frame"), Tone::Value));
             }
-            // Memory: the process's private memory in the PC's physical
-            // memory (`crate::host::private_resident`); the card's own memory in
+            // Memory: the process's private committed bytes
+            // (`crate::host::private_bytes`); the card's own memory in
             // use, the target the layer aims to stay under
             // (`crate::cardmem`) and the budget, then that memory by the
             // layer's pools ([`memory`]); and the PC's memory shared with
             // the card once it is used.
-            rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
+            rows.push(line("Commit", format!("{:.1} GB", gb(commit)), Tone::Value));
             if let (Some(g), Some(target)) = (groups, target) {
                 let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
                 rows.push(line("VRAM", format!("{:.1} / {:.1} / {:.1} GB", gb(g[0][1]), gb(target), gb(g[0][0])), over(g[0])));

@@ -261,7 +261,7 @@ extern "system" fn modes(
         width,
         height,
         refresh: [60, 1],
-        format: 0,
+        format: if _format != 0 { _format } else { 28 },
         scanlines: 1, // progressive
         scaling: 0,
         flags: 0,

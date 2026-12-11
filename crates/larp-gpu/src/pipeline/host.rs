@@ -320,7 +320,9 @@ impl GraphicsState {
                     e.AlignedByteOffset
                 };
                 let bytes = crate::resource::element(format).map_or(0, |(b, _)| b as u32);
-                next[slot] = offset + bytes;
+                // Saturating: a catalog record can name an offset near
+                // u32::MAX, which wrapped (or panicked in debug) here.
+                next[slot] = offset.saturating_add(bytes);
                 Input {
                     slot: slot as u32,
                     offset,
@@ -1326,5 +1328,69 @@ fn root_signature(
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
         Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A state with one input element per record: `[semantic_index, format,
+    /// input_slot, aligned_byte_offset, input_slot_class, instance_data_step_rate]`.
+    fn state_with(fields: &[[u32; 6]]) -> GraphicsState {
+        let names: Vec<_> = fields
+            .iter()
+            .map(|f| std::ffi::CString::new(format!("SEM{}", f[0])).unwrap())
+            .collect();
+        let mut graphics = GraphicsState::default();
+        graphics.inputs = fields
+            .iter()
+            .zip(&names)
+            .map(|(f, name)| D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: PCSTR(name.as_ptr().cast()),
+                SemanticIndex: f[0],
+                Format: DXGI_FORMAT(f[1] as i32),
+                InputSlot: f[2],
+                AlignedByteOffset: f[3],
+                InputSlotClass: D3D12_INPUT_CLASSIFICATION(f[4] as i32),
+                InstanceDataStepRate: f[5],
+            })
+            .collect();
+        graphics.names = names;
+        graphics
+    }
+
+    const PER_VERTEX: u32 = 0;
+
+    #[test]
+    fn elements_keeps_the_offsets_of_valid_records() {
+        // A 4-byte format at offset 16, then an appended 4-byte element: the
+        // offsets the pre-fix code produced must be the ones it still produces.
+        let graphics = state_with(&[
+            [0, 41, 0, 16, PER_VERTEX, 0],
+            [1, 41, 0, u32::MAX, PER_VERTEX, 0],
+        ]);
+        let elements = graphics.elements();
+        assert_eq!(elements.len(), 2);
+        assert_eq!(elements[0].offset, 16);
+        assert_eq!(elements[1].offset, 20);
+        assert_eq!(elements[0].slot, 0);
+        assert_eq!(elements[1].slot, 0);
+    }
+
+    #[test]
+    fn elements_saturates_the_running_offset_near_u32_max() {
+        // A record with AlignedByteOffset = u32::MAX - 1 and a 4-byte format,
+        // then an appended element: pre-fix the running offset panicked in
+        // debug and wrapped to 2 in release, so the appended element read
+        // offset 2; it must now saturate at u32::MAX.
+        let graphics = state_with(&[
+            [0, 41, 0, u32::MAX - 1, PER_VERTEX, 0],
+            [1, 41, 0, u32::MAX, PER_VERTEX, 0],
+        ]);
+        let elements = graphics.elements();
+        assert_eq!(elements.len(), 2);
+        assert_eq!(elements[0].offset, u32::MAX - 1);
+        assert_eq!(elements[1].offset, u32::MAX);
     }
 }

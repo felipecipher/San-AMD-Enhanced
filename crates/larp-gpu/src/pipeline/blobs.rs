@@ -66,9 +66,49 @@ pub(crate) fn dir() -> Option<&'static PathBuf> {
 /// the process, which the host takes no other run's pipelines with
 /// (`crate::pix`), and under vkd3d-proton one for each host the blobs are
 /// made for ([`vkd3d_host`]).
+/// Ensures the Windows pipeline blob and replay list cache belong to the
+/// current runtime build, shader config, Agility SDK, GPU, and driver so
+/// stale `D3D12_CACHED_PIPELINE_STATE` blobs never crash driver compilation.
+pub(super) fn ensure_valid_stamp() {
+    static CHECKED: OnceLock<()> = OnceLock::new();
+    let Some(dir) = DIR.get() else { return };
+    if crate::pix::capturing() || crate::host::on_wine() {
+        return;
+    }
+    let Some(host) = crate::host::host() else { return };
+    CHECKED.get_or_init(|| {
+        let gpu = host.adapter_stamp().unwrap_or_else(|| "unknown".to_owned());
+        let expected = format!(
+            "v={};agility=620;sig={};gpu={gpu}",
+            env!("CARGO_PKG_VERSION"),
+            crate::shader_cache::host_signature()
+        );
+        let stamp_path = dir.join("stamp.txt");
+        if std::fs::read_to_string(&stamp_path).ok().is_some_and(|s| s.trim() == expected) {
+            return;
+        }
+        let blobs_dir = dir.join("blobs");
+        let created_psos = dir.join("created-pipelines.bin");
+        let created_shd = dir.join("created-shaders.bin");
+        let had_stale = blobs_dir.exists() || created_psos.exists() || created_shd.exists();
+        if had_stale {
+            tracing::info!(
+                gpu = %gpu,
+                "pipeline cache: build, GPU, or driver changed; clearing stale PSO blobs and created-pipelines cache"
+            );
+            let _ = std::fs::remove_dir_all(&blobs_dir);
+            let _ = std::fs::remove_file(&created_psos);
+            let _ = std::fs::remove_file(&created_shd);
+        }
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(&stamp_path, expected);
+    });
+}
+
 fn entries() -> Option<PathBuf> {
     static ENTRIES: OnceLock<PathBuf> = OnceLock::new();
     let dir = DIR.get()?;
+    ensure_valid_stamp();
     Some(
         ENTRIES
             .get_or_init(|| {

@@ -692,6 +692,7 @@ fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
 /// Every creation the file holds; empty with no cache
 /// folder or no file.
 pub(crate) fn list() -> Vec<Listed> {
+    super::blobs::ensure_valid_stamp();
     let Some(dir) = super::blobs::dir() else { return Vec::new() };
     parse(&std::fs::read(dir.join(FILE)).unwrap_or_default()).0
 }

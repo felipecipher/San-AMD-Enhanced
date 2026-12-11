@@ -26,8 +26,37 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
+/// The commit the program is built from, for the first line of its log
+/// (`src/header.rs`): `LARP_COMMIT` where the build sets it (a source
+/// archive has no repository), else what git says of the checkout, with
+/// `-dirty` when tracked files differ from it. "unknown" without either.
+fn source_commit() {
+    println!("cargo:rerun-if-env-changed=LARP_COMMIT");
+    println!("cargo:rerun-if-env-changed=LARP_BUILD");
+    let git = |args: &[&str]| -> Option<String> {
+        let out = Command::new("git").args(args).output().ok()?;
+        let text = String::from_utf8(out.stdout).ok()?;
+        (out.status.success() && !text.trim().is_empty()).then(|| text.trim().to_owned())
+    };
+    // A commit or a checkout moves HEAD's log (a linked worktree has its own).
+    for file in ["HEAD", "logs/HEAD"] {
+        if let Some(path) = git(&["rev-parse", "--git-path", file]) {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
+    let commit = std::env::var("LARP_COMMIT").ok().filter(|c| !c.trim().is_empty()).or_else(|| {
+        let commit = git(&["rev-parse", "--short=12", "HEAD"])?;
+        let dirty = Command::new("git").args(["diff", "--quiet", "HEAD"]).status().is_ok_and(|s| !s.success());
+        Some(if dirty { format!("{commit}-dirty") } else { commit })
+    });
+    let commit = commit.unwrap_or_else(|| "unknown".to_owned());
+    let commit: String = commit.trim().chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')).collect();
+    println!("cargo:rustc-env=LARP_COMMIT_BUILT={commit}");
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    source_commit();
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
@@ -89,7 +118,7 @@ fn dxc() -> PathBuf {
 /// Strips SPIRV-Cross inlined `v_mul_legacy_f32` zero-guards and `-0`
 /// `v_max_f32`/`v_min_f32` sign-bit tie-breakers so dxc/amdxc64 emit native
 /// 1-op multiply/min/max and contract FMAs.
-fn strip_legacy_guards(src: &str) -> Option<String> {
+fn strip_legacy_guards(src: &str, keep_mul_legacy: bool) -> Option<String> {
     let bytes = src.as_bytes();
     let n = bytes.len();
     let mut out = String::with_capacity(n);
@@ -98,7 +127,9 @@ fn strip_legacy_guards(src: &str) -> Option<String> {
 
     while i < n {
         if bytes[i] == b'(' && i + 1 < n && bytes[i + 1] == b'(' {
-            if let Some(end) = match_mul_legacy(src, i) {
+            if !keep_mul_legacy
+                && let Some(end) = match_mul_legacy(src, i)
+            {
                 i = end;
                 changed = true;
                 continue;
@@ -153,7 +184,10 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, keep_precise: bool
     let mut temp_src: Option<PathBuf> = None;
     let input: &Path = if !keep_precise {
         if let Ok(text) = std::fs::read_to_string(from) {
-            if let Some(stripped) = strip_legacy_guards(&text) {
+            // Preserve 0*Inf=0 (v_mul_legacy_f32) on inline ray-tracing and water
+            // volumetric shaders where rsqrt(0)/barycentric/t_max products can hit Inf.
+            let keep_mul_legacy = text.contains("TraceRayInline") || text.contains("group_sums");
+            if let Some(stripped) = strip_legacy_guards(&text, keep_mul_legacy) {
                 let p = to.with_extension("opt.hlsl");
                 std::fs::write(&p, stripped).map_err(|e| format!("{}: {e}", p.display()))?;
                 temp_src = Some(p);

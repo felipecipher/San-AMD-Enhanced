@@ -17,8 +17,9 @@
 mod font;
 pub mod perf;
 
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
 
 /// The colour of a span of text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -456,6 +457,67 @@ impl Texel {
     }
 }
 
+/// Single-frame overlay duration threshold above which a diagnostic breakdown
+/// is emitted to `play.log`.
+pub(crate) const SLOW_OVERLAY_THRESHOLD_NS: u64 = 15_000_000;
+const SLOW_OVERLAY_THROTTLE_MS: u64 = 2_000;
+
+fn should_log_slow(now_ms: u64, last_logged_plus_one: &AtomicU64) -> bool {
+    let tag = now_ms.saturating_add(1);
+    loop {
+        let prev = last_logged_plus_one.load(Ordering::Relaxed);
+        if prev != 0 && now_ms.saturating_sub(prev - 1) < SLOW_OVERLAY_THROTTLE_MS {
+            return false;
+        }
+        if last_logged_plus_one
+            .compare_exchange_weak(prev, tag, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+}
+
+/// Logs a throttled (max once per 2s) breakdown to `play.log` whenever the
+/// overlay path exceeds 15 ms on a single frame.
+pub(crate) fn report_slow_overlay(
+    gather_ns: u64,
+    paint_encode_ns: u64,
+    upload_copy_ns: u64,
+    d3d12_record_submit_ns: u64,
+    fence_wait_ns: u64,
+) {
+    let total_ns = gather_ns
+        .saturating_add(paint_encode_ns)
+        .saturating_add(upload_copy_ns)
+        .saturating_add(d3d12_record_submit_ns)
+        .saturating_add(fence_wait_ns);
+    if total_ns <= SLOW_OVERLAY_THRESHOLD_NS {
+        return;
+    }
+    static START: OnceLock<Instant> = OnceLock::new();
+    static LAST_LOGGED: AtomicU64 = AtomicU64::new(0);
+    let now_ms = START.get_or_init(Instant::now).elapsed().as_millis().min(u128::from(u64::MAX - 1)) as u64;
+    if !should_log_slow(now_ms, &LAST_LOGGED) {
+        return;
+    }
+    let ms = |ns: u64| ns as f64 / 1_000_000.0;
+    let total_ms = ms(total_ns);
+    let gather_ms = ms(gather_ns);
+    let paint_encode_ms = ms(paint_encode_ns);
+    let upload_copy_ms = ms(upload_copy_ns);
+    let record_submit_ms = ms(d3d12_record_submit_ns);
+    let fence_wait_ms = ms(fence_wait_ns);
+    tracing::warn!(
+        "slow overlay frame ({total_ms:.2} ms > 15 ms): \
+         state_gather={gather_ms:.2} ms, \
+         cpu_paint_encode={paint_encode_ms:.2} ms, \
+         upload_copy={upload_copy_ms:.2} ms, \
+         d3d12_record_submit={record_submit_ms:.2} ms, \
+         fence_wait={fence_wait_ms:.2} ms"
+    );
+}
+
 /// An f32 in [0, 1] as an IEEE half (normal values and zero only).
 fn half(v: f32) -> u16 {
     if v <= 0.0 {
@@ -469,48 +531,117 @@ fn half(v: f32) -> u16 {
     ((exp as u16) << 10) | ((bits >> 13) & 0x3FF) as u16
 }
 
-/// Writes `picture` into `to`, rows `pitch` bytes apart, as `texel`s.
-/// The colours are display values: stored as they are in the eight- and
-/// ten-bit formats (which the title's frame fills with display values),
-/// made linear for the float one.
-///
-/// # Safety
-/// `to` must be writable for `pitch * picture.height` bytes, and `pitch`
-/// at least `picture.width * texel.bytes()`.
-pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch: usize) {
-    let linear = |v: u8| {
-        let c = f32::from(v) / 255.0;
-        if c <= 0.04045 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
+fn srgb_to_linear_u8(v: u8) -> f32 {
+    let c = f32::from(v) / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn srgb_linear_lut() -> &'static [f32; 256] {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(|| std::array::from_fn(|i| srgb_to_linear_u8(i as u8)))
+}
+
+fn rgba16f_lut() -> &'static [u16; 256] {
+    static LUT: OnceLock<[u16; 256]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let lin = srgb_linear_lut();
+        std::array::from_fn(|i| half(lin[i]))
+    })
+}
+
+/// Encodes `picture` into a cached CPU byte buffer `dst`, rows `pitch` bytes
+/// apart, as `texel`s. Never touches write-combined GPU upload memory directly.
+pub(crate) fn encode_to_vec(picture: &Picture, texel: Texel, dst: &mut Vec<u8>, pitch: usize) {
+    let row_bytes = picture.width as usize * texel.bytes();
+    assert!(pitch >= row_bytes, "overlay pitch {pitch} smaller than row bytes {row_bytes}");
+    let total = pitch * picture.height as usize;
+    dst.resize(total, 0);
+
+    let width = picture.width as usize;
+    let height = picture.height as usize;
+    match texel {
+        Texel::Rgba8 => {
+            for y in 0..height {
+                let row = &picture.pixels[y * width..(y + 1) * width];
+                let out = &mut dst[y * pitch..y * pitch + row_bytes];
+                for (&[r, g, b], px) in row.iter().zip(out.chunks_exact_mut(4)) {
+                    px.copy_from_slice(&[r, g, b, 255]);
+                }
+            }
         }
-    };
-    for y in 0..picture.height as usize {
-        let row = &picture.pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
-        // SAFETY: inside the caller's rows.
-        let out = unsafe { to.add(y * pitch) };
-        for (x, &[r, g, b]) in row.iter().enumerate() {
-            // SAFETY: as above; `x` is below the width.
-            unsafe {
-                match texel {
-                    Texel::Rgba8 => out
-                        .add(4 * x)
-                        .cast::<[u8; 4]>()
-                        .write_unaligned([r, g, b, 255]),
-                    Texel::Bgra8 => out
-                        .add(4 * x)
-                        .cast::<[u8; 4]>()
-                        .write_unaligned([b, g, r, 255]),
-                    Texel::Rgb10a2 => {
+        Texel::Bgra8 => {
+            for y in 0..height {
+                let row = &picture.pixels[y * width..(y + 1) * width];
+                let out = &mut dst[y * pitch..y * pitch + row_bytes];
+                for (&[r, g, b], px) in row.iter().zip(out.chunks_exact_mut(4)) {
+                    px.copy_from_slice(&[b, g, r, 255]);
+                }
+            }
+        }
+        Texel::Rgb10a2 => {
+            if crate::hdr::hdr_mode() == crate::hdr::HDR_MODE_PQ {
+                let lin = srgb_linear_lut();
+                let pw = crate::hdr::paper_white();
+                let to_pq = |nits: f32| -> u32 {
+                    if nits <= 0.0 {
+                        return 0;
+                    }
+                    let y = (nits / 10_000.0).clamp(0.0, 1.0);
+                    let p = y.powf(0.159_301_76);
+                    let pq = ((0.835_937_5 + 18.851_562 * p) / (1.0 + 18.6875 * p)).powf(78.843_75);
+                    (pq.clamp(0.0, 1.0) * 1023.0).round() as u32
+                };
+                // Small direct-mapped cache for repeated solid/band/text colors.
+                let mut cache = [(u32::MAX, 0u32); 16];
+                for y in 0..height {
+                    let row = &picture.pixels[y * width..(y + 1) * width];
+                    let out = &mut dst[y * pitch..y * pitch + row_bytes];
+                    for (&[r, g, b], px) in row.iter().zip(out.chunks_exact_mut(4)) {
+                        let key = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+                        let slot = (usize::from(r) ^ (usize::from(g) << 2) ^ (usize::from(b) << 4)) & 15;
+                        let v = if cache[slot].0 == key {
+                            cache[slot].1
+                        } else {
+                            let lr = lin[usize::from(r)];
+                            let lg = lin[usize::from(g)];
+                            let lb = lin[usize::from(b)];
+                            let n_r = (0.6274039 * lr + 0.3292830 * lg + 0.0433131 * lb) * pw;
+                            let n_g = (0.0690973 * lr + 0.9195404 * lg + 0.0113623 * lb) * pw;
+                            let n_b = (0.0163914 * lr + 0.0880133 * lg + 0.8955953 * lb) * pw;
+                            let packed = to_pq(n_r) | (to_pq(n_g) << 10) | (to_pq(n_b) << 20) | (3 << 30);
+                            cache[slot] = (key, packed);
+                            packed
+                        };
+                        px.copy_from_slice(&v.to_ne_bytes());
+                    }
+                }
+            } else {
+                for y in 0..height {
+                    let row = &picture.pixels[y * width..(y + 1) * width];
+                    let out = &mut dst[y * pitch..y * pitch + row_bytes];
+                    for (&[r, g, b], px) in row.iter().zip(out.chunks_exact_mut(4)) {
                         let ten = |v: u8| u32::from(v) * 1023 / 255;
-                        let v = ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30;
-                        out.add(4 * x).cast::<u32>().write_unaligned(v);
+                        let v = ten(r) | (ten(g) << 10) | (ten(b) << 20) | (3 << 30);
+                        px.copy_from_slice(&v.to_ne_bytes());
                     }
-                    Texel::Rgba16f => {
-                        let v = [half(linear(r)), half(linear(g)), half(linear(b)), half(1.0)];
-                        out.add(8 * x).cast::<[u16; 4]>().write_unaligned(v);
-                    }
+                }
+            }
+        }
+        Texel::Rgba16f => {
+            let lut = rgba16f_lut();
+            let alpha = half(1.0).to_ne_bytes();
+            for y in 0..height {
+                let row = &picture.pixels[y * width..(y + 1) * width];
+                let out = &mut dst[y * pitch..y * pitch + row_bytes];
+                for (&[r, g, b], px) in row.iter().zip(out.chunks_exact_mut(8)) {
+                    px[0..2].copy_from_slice(&lut[usize::from(r)].to_ne_bytes());
+                    px[2..4].copy_from_slice(&lut[usize::from(g)].to_ne_bytes());
+                    px[4..6].copy_from_slice(&lut[usize::from(b)].to_ne_bytes());
+                    px[6..8].copy_from_slice(&alpha);
                 }
             }
         }
@@ -521,7 +652,12 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
 /// was drawn with (`look_of` gives it, or none if the panel does not fit),
 /// unless it is the one numbered `drawn`. Drawn outside the place's lock,
 /// which [`show`] takes.
-fn picture(place: Place, drawn: u64, look_of: impl FnOnce(&Panel) -> Option<Look>) -> Option<(u64, Picture, Look)> {
+fn picture_timed(
+    place: Place,
+    drawn: u64,
+    look_of: impl FnOnce(&Panel) -> Option<Look>,
+) -> Option<(u64, Picture, Look, u64, u64)> {
+    let gather_start = Instant::now();
     let (number, panel) = {
         let panel = SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
         let (number, panel) = panel.as_ref()?;
@@ -531,31 +667,102 @@ fn picture(place: Place, drawn: u64, look_of: impl FnOnce(&Panel) -> Option<Look
         (*number, panel.clone())
     };
     let look = look_of(&panel)?;
-    Some((number, raster(&panel, look), look))
+    let gather_ns = gather_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+    let paint_start = Instant::now();
+    let pic = raster(&panel, look);
+    let paint_ns = paint_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+    Some((number, pic, look, gather_ns, paint_ns))
 }
 
-pub(crate) use copy::record;
+pub(crate) use copy::{record, record_timed};
 
 /// The copy of the drawn panel into the back buffer (D3D12).
 mod copy {
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
 
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, scale, size};
+    use super::{
+        Look, PLACES, Panel, Place, SLOTS, Texel, encode_to_vec, picture_timed, report_slow_overlay, scale, size,
+    };
 
-    /// A place's drawn panel: an upload buffer laid out as a texture of the
-    /// back buffer's format, for one output, and the number of the panel in
-    /// it. A changed panel is drawn into a new buffer; the one before lives
-    /// on with the lists that copy from it.
+    const UPLOAD_RING: usize = 4;
+
+    struct MappedPtr(*mut u8);
+    // SAFETY: D3D12 upload heap mappings stay valid until the owning ID3D12Resource is dropped;
+    // CPU writes are serialized by `DRAWN` and `in_flight` submission fence tracking.
+    unsafe impl Send for MappedPtr {}
+    unsafe impl Sync for MappedPtr {}
+
+    struct UploadSlot {
+        resource: ID3D12Resource,
+        data: MappedPtr,
+        capacity: u64,
+        /// Submission number (`host::submissions().0`) that last read this buffer,
+        /// `0` when idle/finished, or `u64::MAX` while recording before submission.
+        in_flight: Arc<AtomicU64>,
+    }
+
+    /// A place's drawn panel: an N-buffered ring of upload buffers laid out as
+    /// textures of the back buffer's format, a cached CPU staging buffer, and
+    /// the number of the panel currently encoded.
     struct Drawn {
         output: (u32, u32, i32),
-        buffer: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+        ring: Vec<UploadSlot>,
+        active: Option<(usize, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+        fallback: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+        staging: Vec<u8>,
         number: u64,
         /// How far the picture stands in from the output's edges (the
         /// corner's panel).
         inset: u32,
+    }
+
+    /// Overlay buffers recorded into a command list, along with per-stage
+    /// timings and ring-slot completion tokens.
+    pub(crate) struct Recorded {
+        buffers: Vec<ID3D12Resource>,
+        tokens: Vec<(Arc<AtomicU64>, u64)>,
+        gather_ns: u64,
+        paint_encode_ns: u64,
+        upload_copy_ns: u64,
+        record_ns: u64,
+    }
+
+    impl Recorded {
+        /// Marks the ring-buffered upload slots used by this frame with the
+        /// submission number returned by `Host::execute_own` (or `0` after
+        /// synchronous `Host::execute`).
+        pub(crate) fn submitted(&mut self, flown: u64) {
+            for (token, _) in self.tokens.drain(..) {
+                token.store(flown, Ordering::Release);
+            }
+        }
+
+        /// Finalizes timing diagnostics (logging to `play.log` if total overlay
+        /// time exceeded 15 ms, throttled to max once per 2s) and returns the
+        /// upload buffers to retire until the GPU completes.
+        pub(crate) fn finish(mut self, submit_ns: u64, fence_wait_ns: u64) -> Vec<ID3D12Resource> {
+            report_slow_overlay(
+                self.gather_ns,
+                self.paint_encode_ns,
+                self.upload_copy_ns,
+                self.record_ns.saturating_add(submit_ns),
+                fence_wait_ns,
+            );
+            std::mem::take(&mut self.buffers)
+        }
+    }
+
+    impl Drop for Recorded {
+        fn drop(&mut self) {
+            for (token, prev) in self.tokens.drain(..) {
+                token.store(prev, Ordering::Release);
+            }
+        }
     }
 
     /// Between the corner's panel and the output's edges, before scaling.
@@ -599,13 +806,75 @@ mod copy {
         width: u32,
         height: u32,
     ) -> Option<Vec<ID3D12Resource>> {
-        let texel = texel(format)?;
-        let buffers: Vec<ID3D12Resource> = PLACES
-            .iter()
-            .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
-            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
-            .collect();
+        let rec = record_impl(host, list, back, format, width, height, false)?;
+        let buffers = rec.finish(0, 0);
         (!buffers.is_empty()).then_some(buffers)
+    }
+
+    /// Variant of [`record`] for `Host::present` that tracks ring-buffer
+    /// submission tokens and collects full per-stage timing breakdown.
+    pub(crate) fn record_timed(
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        format: DXGI_FORMAT,
+        width: u32,
+        height: u32,
+    ) -> Option<Recorded> {
+        let rec = record_impl(host, list, back, format, width, height, true)?;
+        (!rec.buffers.is_empty()).then_some(rec)
+    }
+
+    fn record_impl(
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        format: DXGI_FORMAT,
+        width: u32,
+        height: u32,
+        track_ring: bool,
+    ) -> Option<Recorded> {
+        let texel = texel(format)?;
+        let mut gather_ns = super::perf::take_gather_ns();
+        let mut paint_encode_ns = 0u64;
+        let mut upload_copy_ns = 0u64;
+        let mut record_ns = 0u64;
+        let mut buffers = Vec::new();
+        let mut tokens = Vec::new();
+
+        for &place in &PLACES {
+            if !SLOTS[place as usize].shown.load(Ordering::Acquire) {
+                continue;
+            }
+            if let Some((buf, token)) = record_one(
+                host,
+                list,
+                back,
+                format,
+                texel,
+                width,
+                height,
+                place,
+                track_ring,
+                &mut gather_ns,
+                &mut paint_encode_ns,
+                &mut upload_copy_ns,
+                &mut record_ns,
+            ) {
+                buffers.push(buf);
+                if let Some(t) = token {
+                    tokens.push(t);
+                }
+            }
+        }
+        Some(Recorded {
+            buffers,
+            tokens,
+            gather_ns,
+            paint_encode_ns,
+            upload_copy_ns,
+            record_ns,
+        })
     }
 
     /// [`record`] for the panel at `place`.
@@ -619,13 +888,32 @@ mod copy {
         width: u32,
         height: u32,
         place: Place,
-    ) -> Option<ID3D12Resource> {
+        track_ring: bool,
+        gather_ns: &mut u64,
+        paint_encode_ns: &mut u64,
+        upload_copy_ns: &mut u64,
+        record_ns: &mut u64,
+    ) -> Option<(ID3D12Resource, Option<(Arc<AtomicU64>, u64)>)> {
+        let lock_start = Instant::now();
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let output = (width, height, format.0);
-        if drawn.as_ref().is_some_and(|d| d.output != output) {
-            *drawn = None;
+        let d = drawn.get_or_insert_with(|| Drawn {
+            output,
+            ring: Vec::new(),
+            active: None,
+            fallback: None,
+            staging: Vec::new(),
+            number: 0,
+            inset: 0,
+        });
+        if d.output != output {
+            d.output = output;
+            d.ring.clear();
+            d.active = None;
+            d.fallback = None;
+            d.number = 0;
+            d.inset = 0;
         }
-        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0 });
         let look_of = |panel: &Panel| match place {
             Place::Middle => {
                 let s = scale(panel, width, height);
@@ -637,10 +925,26 @@ mod copy {
                 (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(look)
             }
         };
-        if let Some((number, picture, look)) = picture(place, d.number, look_of) {
+        let pic = picture_timed(place, d.number, look_of);
+        *gather_ns = gather_ns.saturating_add(lock_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
+
+        if let Some((number, picture, look, pic_gather_ns, pic_paint_ns)) = pic {
+            // `lock_start.elapsed()` already covers `picture_timed`; add only its
+            // internal gather split? No, subtract `pic_paint_ns` from `gather_ns` so
+            // gather and paint don't double-count!
+            *gather_ns = gather_ns.saturating_sub(pic_paint_ns);
+            let _ = pic_gather_ns;
+
+            let encode_start = Instant::now();
             let pitch = (picture.width as u64 * texel.bytes() as u64)
                 .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
-            let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
+            let needed = pitch * u64::from(picture.height);
+            encode_to_vec(&picture, texel, &mut d.staging, pitch as usize);
+            *paint_encode_ns = paint_encode_ns
+                .saturating_add(pic_paint_ns)
+                .saturating_add(encode_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
+
+            let upload_start = Instant::now();
             let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                 Offset: 0,
                 Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
@@ -651,17 +955,88 @@ mod copy {
                     RowPitch: pitch as u32,
                 },
             };
-            // SAFETY: the new buffer, mapped, is `pitch` bytes a row for the
-            // picture's rows, and nothing reads it yet.
-            unsafe { encode(&picture, texel, data, pitch as usize) };
-            d.buffer = Some((resource, footprint));
+
+            if track_ring {
+                let (_, finished) = crate::host::submissions();
+                let mut chosen = d
+                    .ring
+                    .iter()
+                    .position(|s| s.in_flight.load(Ordering::Acquire) <= finished && s.capacity >= needed);
+                if chosen.is_none()
+                    && let Some(idx) = d.ring.iter().position(|s| s.in_flight.load(Ordering::Acquire) <= finished)
+                {
+                    let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, needed)?;
+                    d.ring[idx] = UploadSlot {
+                        resource,
+                        data: MappedPtr(data),
+                        capacity: needed,
+                        in_flight: Arc::new(AtomicU64::new(0)),
+                    };
+                    chosen = Some(idx);
+                }
+                if chosen.is_none() && d.ring.len() < UPLOAD_RING {
+                    let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, needed)?;
+                    d.ring.push(UploadSlot {
+                        resource,
+                        data: MappedPtr(data),
+                        capacity: needed,
+                        in_flight: Arc::new(AtomicU64::new(0)),
+                    });
+                    chosen = Some(d.ring.len() - 1);
+                }
+                if let Some(idx) = chosen {
+                    // SAFETY: slot `in_flight <= finished`, so the GPU is done with it,
+                    // and `d.staging.len() == needed <= slot.capacity`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(d.staging.as_ptr(), d.ring[idx].data.0, d.staging.len());
+                    }
+                    d.active = Some((idx, footprint));
+                    d.fallback = None;
+                } else {
+                    let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, needed)?;
+                    // SAFETY: newly allocated upload buffer of `needed` bytes.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(d.staging.as_ptr(), data, d.staging.len());
+                    }
+                    d.active = None;
+                    d.fallback = Some((resource, footprint));
+                }
+            } else {
+                let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, needed)?;
+                // SAFETY: newly allocated upload buffer of `needed` bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(d.staging.as_ptr(), data, d.staging.len());
+                }
+                d.active = None;
+                d.fallback = Some((resource, footprint));
+            }
             d.number = number;
             d.inset = if place == Place::Middle { 0 } else { look.px(CORNER_INSET) };
+            *upload_copy_ns = upload_copy_ns.saturating_add(upload_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
         }
-        let (buffer, footprint) = d.buffer.as_ref()?;
+
+        let rec_start = Instant::now();
+        let (buffer, footprint, token) = if let Some((idx, footprint)) = d.active {
+            let slot = &d.ring[idx];
+            let tok = if track_ring {
+                let prev = slot.in_flight.swap(u64::MAX, Ordering::AcqRel);
+                Some((slot.in_flight.clone(), prev))
+            } else {
+                None
+            };
+            (&slot.resource, footprint, tok)
+        } else if let Some((buffer, footprint)) = d.fallback.as_ref() {
+            (buffer, *footprint, None)
+        } else {
+            return None;
+        };
+
         let f = footprint.Footprint;
         let inset = d.inset;
         if f.Width + inset > width || f.Height + inset > height {
+            if let Some((tok, prev)) = token {
+                tok.store(prev, Ordering::Release);
+            }
             return None;
         }
         let (x, y) = match place {
@@ -673,7 +1048,7 @@ mod copy {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(buffer) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
         };
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: as above.
@@ -685,6 +1060,47 @@ mod copy {
         // holds the footprint at (x, y); the caller keeps the buffer until
         // the list has run.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
-        Some(buffer.clone())
+        *record_ns = record_ns.saturating_add(rec_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
+        Some((buffer.clone(), token))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicU64;
+
+    use super::{Picture, SLOW_OVERLAY_THRESHOLD_NS, Texel, encode_to_vec, should_log_slow};
+
+    #[test]
+    fn encode_to_vec_writes_aligned_rows_into_cpu_staging() {
+        let pic = Picture {
+            width: 2,
+            height: 2,
+            pixels: vec![[10, 20, 30], [40, 50, 60], [70, 80, 90], [100, 110, 120]],
+        };
+        let mut buf = Vec::new();
+        encode_to_vec(&pic, Texel::Rgba8, &mut buf, 256);
+        assert_eq!(buf.len(), 512);
+        assert_eq!(&buf[0..8], &[10, 20, 30, 255, 40, 50, 60, 255]);
+        assert_eq!(&buf[256..264], &[70, 80, 90, 255, 100, 110, 120, 255]);
+
+        encode_to_vec(&pic, Texel::Bgra8, &mut buf, 256);
+        assert_eq!(&buf[0..8], &[30, 20, 10, 255, 60, 50, 40, 255]);
+
+        encode_to_vec(&pic, Texel::Rgba16f, &mut buf, 256);
+        assert_eq!(buf.len(), 512);
+        let alpha = u16::from_ne_bytes([buf[6], buf[7]]);
+        assert_eq!(alpha, 0x3C00); // 1.0 in IEEE half-float
+    }
+
+    #[test]
+    fn slow_overlay_throttle_allows_first_then_2s_interval() {
+        let last = AtomicU64::new(0);
+        assert!(should_log_slow(0, &last));
+        assert!(!should_log_slow(500, &last));
+        assert!(!should_log_slow(1999, &last));
+        assert!(should_log_slow(2000, &last));
+        assert!(!should_log_slow(2500, &last));
+        assert_eq!(SLOW_OVERLAY_THRESHOLD_NS, 15_000_000);
     }
 }

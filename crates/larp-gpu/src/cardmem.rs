@@ -421,15 +421,28 @@ impl DynamicGovernor {
 }
 
 /// Whether the dynamic DXGI VRAM pressure governor (`LARP_DYNAMIC_VRAM`) is enabled.
-/// Off by default to preserve 1:1 texture detail and prevent mid-drive band-drop
-/// re-stream spikes on cards with sufficient VRAM; set `LARP_DYNAMIC_VRAM=1`
-/// (or `on`/`true`/`yes`) to opt in on tighter 8-10 GB cards.
+/// Honors explicit `1/true/on/yes` or `0/false/off/no`. When unset,
+/// automatically enables on tighter `<= 10.5 GiB` cards to avoid world-entry
+/// OOM/Device Lost spikes while leaving 12–16+ GB cards untouched (1:1).
 pub fn dynamic_vram_enabled() -> bool {
     *DYNAMIC_VRAM_ON.get_or_init(|| {
-        let on = std::env::var("LARP_DYNAMIC_VRAM").ok().is_some_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes")
-        });
-        tracing::info!(on, "card memory: dynamic VRAM texture governor (LARP_DYNAMIC_VRAM)");
+        let (on, auto_detected) = match std::env::var("LARP_DYNAMIC_VRAM").ok() {
+            Some(v) => {
+                let s = v.trim().to_ascii_lowercase();
+                if matches!(s.as_str(), "1" | "true" | "on" | "yes") {
+                    (true, false)
+                } else {
+                    (false, false)
+                }
+            }
+            None => {
+                let tight_vram = crate::host::host()
+                    .and_then(|h| h.video_memory())
+                    .is_some_and(|[system, ..]| system > 0 && system <= (10_752 << 20));
+                (tight_vram, tight_vram)
+            }
+        };
+        tracing::info!(on, auto_detected, "card memory: dynamic VRAM texture governor (LARP_DYNAMIC_VRAM)");
         on
     })
 }

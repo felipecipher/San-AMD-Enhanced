@@ -1611,6 +1611,14 @@ struct Store {
     limit: u64,
 }
 
+static EMERGENCY_TRIM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Signals `Store::trim` to flush excess kept mip textures proactively
+/// on the next store touch when a VRAM allocation fails under pressure.
+pub(crate) fn request_emergency_trim() {
+    EMERGENCY_TRIM.store(true, Relaxed);
+}
+
 impl Store {
     /// The texture of `name` for a change of a handle of description `key`
     /// (texinfo `texinfo`, for the premise), now one of its users, with its
@@ -1694,10 +1702,27 @@ impl Store {
         if self.kept.is_empty() {
             return;
         }
+        let emergency = EMERGENCY_TRIM.swap(false, Relaxed);
         let frame = crate::frame::current();
-        if self.looked == Some(frame) {
-            self.trim_to_limit(frame);
+        if self.looked == Some(frame) && !emergency {
+            if !crate::cardmem::may_grow(crate::texheap::block_size()) && self.kept_bytes > self.limit / 2 {
+                let half = self.limit / 2;
+                while self.kept_bytes > half {
+                    if self.drop_oldest(frame).is_none() {
+                        break;
+                    }
+                }
+            } else {
+                self.trim_to_limit(frame);
+            }
             return;
+        }
+        if emergency {
+            while self.kept_bytes > (64 << 20) && !self.kept.is_empty() {
+                if self.drop_oldest(frame).is_none() {
+                    break;
+                }
+            }
         }
         self.looked = Some(frame);
         let finished = crate::host::finished();

@@ -277,6 +277,8 @@
     "setting.water_tessellation_quality.label": "Tessellation de l'eau",
     "setting.weapon_max_texture_quality.about": "Qualité maximale des textures des armes.",
     "setting.weapon_max_texture_quality.label": "Textures armes",
+    "setting.weather_fix.about": "Expérimental : corrige la météo bloquée du jeu : maintiens de météo expirés, verrous de météo laissés par les scripts et saison du chapitre de l'histoire atteint. La météo change toujours lentement, selon le calendrier du jeu. Version 1.0.2.1 du jeu uniquement.",
+    "setting.weather_fix.label": "Correctif météo",
     "setting.world_height_shadow_quality.about": "Qualité des ombres de carte de hauteur.",
     "setting.world_height_shadow_quality.label": "Ombres relief monde",
     "status.dlss_answers": "DLSS actif.",

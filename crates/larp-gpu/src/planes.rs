@@ -53,25 +53,36 @@ float3 pq_to_linear(float3 pq) {
     return pow(num / den, 1.0 / 0.1593017578125) * 10000.0;
 }
 float3 linear_to_pq(float3 nits) {
-    float3 y = saturate(nits / 10000.0);
+    float3 y = max(nits / 10000.0, 0.0);
     float3 p = pow(y, 0.1593017578125);
-    return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
+    float3 pq = pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
+    return (nits > 0.0) ? pq : 0.0;
 }
 float4 texel(Corner c) : SV_Target {
     float4 col = plane.Sample(stretch, c.uv);
-    // flags & 2: SDR UI plane over HDR10 PQ back buffer
+    // flags & 2: SDR UI plane composited over an HDR back buffer (bit 0 = PQ, bit 2 = scRGB)
     if ((flags & 2u) != 0u) {
-        float3 lin709 = pow(saturate(col.rgb), 2.2);
-        float3 lin2020 = float3(
-            0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
-            0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
-            0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
-        );
-        col.rgb = linear_to_pq(lin2020 * paper_white_nits);
+        float a = saturate(col.a);
+        float3 straight = (a > 1e-4) ? saturate(col.rgb / a) : saturate(col.rgb);
+        float3 lin709 = pow(straight, 2.2);
+        if ((flags & 4u) != 0u) {
+            float3 scrgb = lin709 * (paper_white_nits / 80.0);
+            col.rgb = (a > 1e-4) ? (scrgb * a) : scrgb;
+        } else {
+            float3 lin2020 = float3(
+                0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
+                0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
+                0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
+            );
+            float3 pq = linear_to_pq(lin2020 * paper_white_nits);
+            col.rgb = (a > 1e-4) ? (pq * a) : pq;
+        }
         return col;
     }
     if (exposure_mul != 1.0) {
-        if ((flags & 1u) != 0u) {
+        if ((flags & 4u) != 0u) {
+            col.rgb = col.rgb * exposure_mul;
+        } else if ((flags & 1u) != 0u) {
             col.rgb = linear_to_pq(pq_to_linear(col.rgb) * exposure_mul);
         } else {
             float3 lin = pow(max(col.rgb, 0.0), 2.2) * exposure_mul;
@@ -385,16 +396,16 @@ pub(crate) fn record_to(
         list.SetGraphicsRootSignature(&pass.root);
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
-        let hdr = crate::hdr::hdr_active();
+        let mode = crate::hdr::hdr_mode();
         let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
         let paper_white = crate::hdr::paper_white();
-        let flags: u32 = if hdr && blend {
-            2
-        } else if hdr {
-            1
-        } else {
-            0
+        let is_sdr_overlay = blend && matches!(viewed, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM);
+        let base_flag: u32 = match mode {
+            crate::hdr::HDR_MODE_PQ => 1,
+            crate::hdr::HDR_MODE_SCRGB => 4,
+            _ => 0,
         };
+        let flags: u32 = if base_flag != 0 && is_sdr_overlay { base_flag | 2 } else { base_flag };
         let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         let vp = aspect_viewport(size).unwrap_or(D3D12_VIEWPORT {
