@@ -242,6 +242,18 @@ public class SanLauncherWindow : Window
     // Auto-download DLL state
     private bool dllDownloadRunning = false;
     private bool d3dAutoRepairAttempted = false;
+    private readonly object agilityCacheLock = new object();
+    private AgilitySdkCacheEntry agilitySdkCache = null;
+
+    private sealed class AgilitySdkCacheEntry
+    {
+        public string Key;
+        public int ExpectedSdk;
+        public bool Ok;
+        public bool Mismatch;
+        public string CheckLabel;
+        public string VersionTag;
+    }
 
     // Auto-updater state
     private bool updateCheckRunning = false;
@@ -1320,97 +1332,157 @@ public class SanLauncherWindow : Window
         return false;
     }
 
-    private int GetExpectedAgilitySdkVersion()
+    private static string BuildFileStamp(string path)
     {
         try
         {
-            string larpExe = System.IO.Path.Combine(baseDir, "bin", "larp.exe");
-            bool isX64;
-            uint sdkVer;
-            if (TryInspectPeExportUInt32(larpExe, "D3D12SDKVersion", out isX64, out sdkVer) && sdkVer >= 600 && sdkVer < 10000)
-                return (int)sdkVer;
+            if (string.IsNullOrEmpty(path)) return ":empty";
+            FileInfo fi = new FileInfo(path);
+            if (!fi.Exists) return path + ":missing";
+            return path + ":" + fi.Length.ToString(CultureInfo.InvariantCulture) + ":" +
+                   fi.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture);
         }
-        catch { }
-        return ExpectedAgilitySdkVersionFallback;
+        catch
+        {
+            return (path ?? "") + ":err";
+        }
     }
 
-    private void InspectAgilitySdk(out bool ok, out bool mismatch, out string checkLabel, out string versionTag)
+    private void InvalidateAgilitySdkCache()
     {
-        int expectedSdk = GetExpectedAgilitySdkVersion();
+        lock (agilityCacheLock)
+        {
+            agilitySdkCache = null;
+        }
+    }
+
+    private AgilitySdkCacheEntry GetOrComputeAgilitySdkState()
+    {
+        string larpExe = System.IO.Path.Combine(baseDir, "bin", "larp.exe");
         string d3dDir = System.IO.Path.Combine(baseDir, "bin", "D3D12");
         string coreDll = System.IO.Path.Combine(d3dDir, "D3D12Core.dll");
         string layersDll = System.IO.Path.Combine(d3dDir, "d3d12SDKLayers.dll");
+        string key = BuildFileStamp(larpExe) + "|" + BuildFileStamp(coreDll) + "|" + BuildFileStamp(layersDll);
 
-        mismatch = false;
-        versionTag = "missing";
+        lock (agilityCacheLock)
+        {
+            if (agilitySdkCache != null && string.Equals(agilitySdkCache.Key, key, StringComparison.Ordinal))
+                return agilitySdkCache;
+        }
+
+        int expectedSdk = ExpectedAgilitySdkVersionFallback;
+        try
+        {
+            bool isX64;
+            uint sdkVer;
+            if (TryInspectPeExportUInt32(larpExe, "D3D12SDKVersion", out isX64, out sdkVer) && sdkVer >= 600 && sdkVer < 10000)
+                expectedSdk = (int)sdkVer;
+        }
+        catch { }
+
+        bool ok;
+        bool mismatch = false;
+        string checkLabel;
+        string versionTag = "missing";
 
         if (!File.Exists(coreDll))
         {
             ok = false;
             checkLabel = "D3D12 Agility SDK " + ExpectedAgilityPackageVersion + " (bin\\D3D12\\D3D12Core.dll missing)";
-            return;
         }
-
-        string fileVerText = "unknown";
-        int maj = 0, min = 0, bld = 0;
-        try
+        else
         {
-            FileVersionInfo fvi = FileVersionInfo.GetVersionInfo(coreDll);
-            maj = fvi.FileMajorPart;
-            min = fvi.FileMinorPart;
-            bld = fvi.FileBuildPart;
-            fileVerText = !string.IsNullOrEmpty(fvi.FileVersion)
-                ? fvi.FileVersion.Trim()
-                : (maj + "." + min + "." + bld + "." + fvi.FilePrivatePart);
-        }
-        catch { }
-
-        bool coreX64;
-        uint coreSdkVer;
-        bool hasSdkExport = TryInspectPeExportUInt32(coreDll, "D3D12SDKVersion", out coreX64, out coreSdkVer);
-        versionTag = fileVerText + (hasSdkExport ? ("/sdk" + coreSdkVer) : "");
-
-        bool layersPresent = File.Exists(layersDll);
-        bool layersX64 = false;
-        if (layersPresent)
-        {
-            uint unused;
-            TryInspectPeExportUInt32(layersDll, "D3D12SDKVersion", out layersX64, out unused);
-            if (!layersX64)
+            string fileVerText = "unknown";
+            int maj = 0, min = 0, bld = 0;
+            try
             {
-                try
+                FileVersionInfo fvi = FileVersionInfo.GetVersionInfo(coreDll);
+                maj = fvi.FileMajorPart;
+                min = fvi.FileMinorPart;
+                bld = fvi.FileBuildPart;
+                fileVerText = !string.IsNullOrEmpty(fvi.FileVersion)
+                    ? fvi.FileVersion.Trim()
+                    : (maj + "." + min + "." + bld + "." + fvi.FilePrivatePart);
+            }
+            catch { }
+
+            bool coreX64;
+            uint coreSdkVer;
+            bool hasSdkExport = TryInspectPeExportUInt32(coreDll, "D3D12SDKVersion", out coreX64, out coreSdkVer);
+            versionTag = fileVerText + (hasSdkExport ? ("/sdk" + coreSdkVer) : "");
+
+            bool layersPresent = File.Exists(layersDll);
+            bool layersX64 = false;
+            if (layersPresent)
+            {
+                uint unused;
+                TryInspectPeExportUInt32(layersDll, "D3D12SDKVersion", out layersX64, out unused);
+                if (!layersX64)
                 {
-                    byte[] lb = File.ReadAllBytes(layersDll);
-                    if (lb.Length >= 0x100 && lb[0] == 0x4D && lb[1] == 0x5A)
+                    try
                     {
-                        int pe = BitConverter.ToInt32(lb, 0x3C);
-                        if (pe >= 0 && pe + 6 <= lb.Length)
-                            layersX64 = (BitConverter.ToUInt16(lb, pe + 4) == 0x8664);
+                        byte[] lb = File.ReadAllBytes(layersDll);
+                        if (lb.Length >= 0x100 && lb[0] == 0x4D && lb[1] == 0x5A)
+                        {
+                            int pe = BitConverter.ToInt32(lb, 0x3C);
+                            if (pe >= 0 && pe + 6 <= lb.Length)
+                                layersX64 = (BitConverter.ToUInt16(lb, pe + 4) == 0x8664);
+                        }
                     }
+                    catch { }
                 }
-                catch { }
+            }
+
+            bool fviOk = (maj == 1 && min == expectedSdk && bld >= 2);
+            bool sdkOk = hasSdkExport && (coreSdkVer == (uint)expectedSdk);
+
+            if (!coreX64 || !sdkOk || !fviOk || !layersPresent || !layersX64)
+            {
+                ok = false;
+                mismatch = true;
+                string foundDesc = fileVerText + (hasSdkExport ? (" (SDK " + coreSdkVer + ")") : "") + (coreX64 ? "" : " [non-x64]");
+                if (!layersPresent)
+                    foundDesc += ", missing d3d12SDKLayers.dll";
+                else if (!layersX64)
+                    foundDesc += ", non-x64 d3d12SDKLayers.dll";
+
+                checkLabel = "D3D12 Agility SDK mismatch: found " + foundDesc + ", expected " + ExpectedAgilityPackageVersion + " (SDK " + expectedSdk + ")";
+            }
+            else
+            {
+                ok = true;
+                checkLabel = "D3D12 Agility SDK " + ExpectedAgilityPackageVersion + " (v" + fileVerText + ", SDK " + coreSdkVer + ", x64)";
             }
         }
 
-        bool fviOk = (maj == 1 && min == expectedSdk && bld >= 2);
-        bool sdkOk = hasSdkExport && (coreSdkVer == (uint)expectedSdk);
-
-        if (!coreX64 || !sdkOk || !fviOk || !layersPresent || !layersX64)
+        AgilitySdkCacheEntry computed = new AgilitySdkCacheEntry
         {
-            ok = false;
-            mismatch = true;
-            string foundDesc = fileVerText + (hasSdkExport ? (" (SDK " + coreSdkVer + ")") : "") + (coreX64 ? "" : " [non-x64]");
-            if (!layersPresent)
-                foundDesc += ", missing d3d12SDKLayers.dll";
-            else if (!layersX64)
-                foundDesc += ", non-x64 d3d12SDKLayers.dll";
-
-            checkLabel = "D3D12 Agility SDK mismatch: found " + foundDesc + ", expected " + ExpectedAgilityPackageVersion + " (SDK " + expectedSdk + ")";
-            return;
+            Key = key,
+            ExpectedSdk = expectedSdk,
+            Ok = ok,
+            Mismatch = mismatch,
+            CheckLabel = checkLabel,
+            VersionTag = versionTag
+        };
+        lock (agilityCacheLock)
+        {
+            agilitySdkCache = computed;
         }
+        return computed;
+    }
 
-        ok = true;
-        checkLabel = "D3D12 Agility SDK " + ExpectedAgilityPackageVersion + " (v" + fileVerText + ", SDK " + coreSdkVer + ", x64)";
+    private int GetExpectedAgilitySdkVersion()
+    {
+        return GetOrComputeAgilitySdkState().ExpectedSdk;
+    }
+
+    private void InspectAgilitySdk(out bool ok, out bool mismatch, out string checkLabel, out string versionTag)
+    {
+        AgilitySdkCacheEntry entry = GetOrComputeAgilitySdkState();
+        ok = entry.Ok;
+        mismatch = entry.Mismatch;
+        checkLabel = entry.CheckLabel;
+        versionTag = entry.VersionTag;
     }
 
     // ==================== DYNAMIC INTERNAL RENDER RESOLUTION ====================
@@ -3202,6 +3274,7 @@ public class SanLauncherWindow : Window
                     ZipFile.ExtractToDirectory(d3dZip, d3dExt);
                     CopyRequiredFile(System.IO.Path.Combine(d3dExt, "build", "native", "bin", "x64", "D3D12Core.dll"), System.IO.Path.Combine(d3dDir, "D3D12Core.dll"));
                     CopyRequiredFile(System.IO.Path.Combine(d3dExt, "build", "native", "bin", "x64", "d3d12SDKLayers.dll"), System.IO.Path.Combine(d3dDir, "d3d12SDKLayers.dll"));
+                    InvalidateAgilitySdkCache();
                     string d3dLic = System.IO.Path.Combine(d3dExt, "LICENSE.txt");
                     if (File.Exists(d3dLic))
                     {

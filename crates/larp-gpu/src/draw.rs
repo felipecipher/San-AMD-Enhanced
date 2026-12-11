@@ -6468,10 +6468,10 @@ impl State {
     }
 
     fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
-        let &(width, height) = larp_core::NATIVE_OUTPUT.get()?;
-        if self.depth != 0 {
+        if !crate::hud_layout::has_native_output() || self.depth != 0 {
             return None;
         }
+        let &(width, height) = larp_core::NATIVE_OUTPUT.get()?;
         let [viewport] = self.viewports.as_slice() else {
             return None;
         };
@@ -6882,7 +6882,8 @@ impl State {
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
             if let Some(((param, dword), signature)) = &parts {
-                for part in 0..crate::indirect::SPLIT {
+                let split_count = crate::indirect::split_parts();
+                for part in 0..split_count {
                     list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
                     list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);

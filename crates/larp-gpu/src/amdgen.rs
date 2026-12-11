@@ -68,21 +68,26 @@ pub(crate) fn driver_too_old(generation: Option<AmdGen>, byte_offset_views: bool
     matches!(generation, Some(AmdGen::Rdna3 | AmdGen::Rdna4)) && !byte_offset_views
 }
 
-/// Host GPU vendor & generation captured once the D3D12 host device is created.
-static HOST_GEN: std::sync::OnceLock<(bool, Option<AmdGen>)> = std::sync::OnceLock::new();
+/// Host GPU vendor, generation, and RDNA 2 workaround flag captured once the D3D12 host device is created.
+static HOST_GEN: std::sync::OnceLock<(bool, Option<AmdGen>, bool)> = std::sync::OnceLock::new();
 
-pub(crate) fn set_host_generation(is_amd: bool, generation: Option<AmdGen>) {
-    let _ = HOST_GEN.set((is_amd, generation));
+pub(crate) fn set_host_generation(is_amd: bool, generation: Option<AmdGen>, rdna2: bool) {
+    let _ = HOST_GEN.set((is_amd, generation, rdna2));
 }
 
 pub(crate) fn non_rdna4_amd(is_amd: bool, generation: Option<AmdGen>) -> bool {
     is_amd && !matches!(generation, Some(AmdGen::Rdna4))
 }
 
+/// True when the host GPU uses RDNA 2 workarounds (RX 6000 series or fallback AMD path without byte-offset views).
+pub(crate) fn is_rdna2() -> bool {
+    HOST_GEN.get().is_some_and(|&(_, _, rdna2)| rdna2)
+}
+
 /// True when the host GPU is an AMD adapter that is not RDNA 4 (RX 9000 series),
 /// i.e. RDNA 1/2/3 or integrated/unknown AMD GPUs that must avoid RDNA 4 / FSR 4 paths.
 pub(crate) fn is_non_rdna4_amd() -> bool {
-    HOST_GEN.get().is_some_and(|&(is_amd, generation)| non_rdna4_amd(is_amd, generation))
+    HOST_GEN.get().is_some_and(|&(is_amd, generation, _)| non_rdna4_amd(is_amd, generation))
 }
 
 /// The user-mode driver version `IDXGIAdapter::CheckInterfaceSupport` gives, as Windows writes

@@ -1779,15 +1779,16 @@ fn worker_count() -> usize {
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)).unwrap_or((logical * 3 / 4).clamp(2, 24)),
         None => (logical * 3 / 4).clamp(2, 24),
     };
-    // On AMD the default is at most 8: the driver's compiler (amdxc64) crashes under parallel
-    // load (larp #208); LARP_PRELOAD_THREADS still wins.
-    let workers = if env_val.is_none() && larp_shader::emit::host_is_amd_now() {
+    // On non-RDNA 4 AMD GPUs the default is at most 8: the driver's compiler (amdxc64) crashes
+    // under heavy parallel load on older RDNA generations (larp #208); RDNA 4 (RX 9000) keeps
+    // full scaling and LARP_PRELOAD_THREADS still wins.
+    let workers = if env_val.is_none() && crate::amdgen::is_non_rdna4_amd() {
         let capped = workers.min(8);
         if capped < workers {
             tracing::info!(
                 workers = capped,
                 uncapped = workers,
-                "host pipeline workers: AMD default capped at 8 (amdxc64 compiler crashes, larp #208; LARP_PRELOAD_THREADS wins)"
+                "host pipeline workers: non-RDNA 4 AMD default capped at 8 (amdxc64 compiler crashes, larp #208; LARP_PRELOAD_THREADS wins)"
             );
         }
         capped
@@ -1893,6 +1894,8 @@ const WARM_BAD_FILE: &str = "warm-bad.txt";
 static SKIPPED_BAD: AtomicU64 = AtomicU64::new(0);
 static GUARD_CAUGHT: AtomicU64 = AtomicU64::new(0);
 static BAD_KEYS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static BAD_KEYS_LOADED: OnceLock<()> = OnceLock::new();
+static HAS_BAD_KEYS: AtomicBool = AtomicBool::new(false);
 
 fn warm_bad_disabled() -> bool {
     std::env::var("LARP_WARM_BAD").is_ok_and(|v| v.trim() == "0")
@@ -1995,17 +1998,37 @@ fn bad_keys<R>(f: impl FnOnce(&mut HashSet<String>) -> R) -> R {
         }
         parse_bad_keys(&listed, &warm_fingerprint())
     });
-    f(keys)
+    let out = f(keys);
+    HAS_BAD_KEYS.store(!keys.is_empty(), Ordering::Release);
+    out
 }
 
 fn is_bad_key(key: &str) -> bool {
+    BAD_KEYS_LOADED.get_or_init(|| bad_keys(|_| {}));
+    if !HAS_BAD_KEYS.load(Ordering::Acquire) {
+        return false;
+    }
     bad_keys(|keys| keys.contains(key))
 }
 
-/// Whether the driver's compiler crashes are caught (`LARP_COMPILER_GUARD=0`: not).
+fn compiler_guard_enabled(env_val: Option<&str>, rdna2: bool) -> bool {
+    match env_val.map(str::trim) {
+        Some("0") => false,
+        Some(v) if v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => false,
+        Some(v) if !v.is_empty() => true,
+        _ => rdna2,
+    }
+}
+
+/// Whether the driver's compiler crashes are caught: defaults to `crate::amdgen::is_rdna2()`
+/// so RDNA 4 (RX 9000) never installs the first-chance VEH or serializes `ACTIVE_JOBS` locks,
+/// while RDNA 2 stays protected (`LARP_COMPILER_GUARD=1` forces on, `=0` forces off).
 fn guard_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_COMPILER_GUARD").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| {
+        let env_val = std::env::var("LARP_COMPILER_GUARD").ok();
+        compiler_guard_enabled(env_val.as_deref(), crate::amdgen::is_rdna2())
+    })
 }
 
 const MAX_SLOTS: usize = 128;
@@ -2603,5 +2626,15 @@ mod tests {
         // A title thread claimed `a` meanwhile: passed over.
         a.queue_state.store(MAKING, Ordering::Relaxed);
         assert_eq!(drained(&mut queue, true), named(&[("c", false), ("b", true)]));
+    }
+
+    #[test]
+    fn compiler_guard_defaults_to_rdna2_only_and_honors_explicit_overrides() {
+        assert!(!super::compiler_guard_enabled(None, false)); // RDNA 4 / RDNA 3 / NVIDIA default off
+        assert!(super::compiler_guard_enabled(None, true));   // RDNA 2 default on
+        assert!(!super::compiler_guard_enabled(Some(""), false));
+        assert!(super::compiler_guard_enabled(Some("1"), false));
+        assert!(!super::compiler_guard_enabled(Some("0"), true));
+        assert!(!super::compiler_guard_enabled(Some("off"), true));
     }
 }

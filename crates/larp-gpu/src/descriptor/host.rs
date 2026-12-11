@@ -59,6 +59,67 @@ fn null_kind_buf_uav(view: &View) -> u8 {
     }
 }
 
+/// Lock-free 1-bit-per-slot occupancy bitset and raw pointer shadow of `HostHeap::kept`
+/// (updated under each slot's `kept[index]` mutex) so `HostHeap::unmake_released` scans
+/// only occupied slots matching `gone` without locking all ~607k `kept` mutexes.
+struct KeptShadow {
+    bits: Box<[std::sync::atomic::AtomicU64]>,
+    raw: Box<[std::sync::atomic::AtomicUsize]>,
+}
+
+impl KeptShadow {
+    fn new(slots: usize) -> Self {
+        use std::sync::atomic::{AtomicU64, AtomicUsize};
+        Self {
+            bits: (0..slots.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            raw: (0..slots).map(|_| AtomicUsize::new(0)).collect(),
+        }
+    }
+
+    fn set(&self, index: usize, raw: usize) {
+        use std::sync::atomic::Ordering;
+        if let Some(cell) = self.raw.get(index) {
+            cell.store(raw, Ordering::Release);
+        }
+        if let Some(word) = self.bits.get(index >> 6) {
+            let bit = 1u64 << (index & 63);
+            if raw != 0 {
+                word.fetch_or(bit, Ordering::Release);
+            } else {
+                word.fetch_and(!bit, Ordering::Release);
+            }
+        }
+    }
+
+    fn for_each_matching(
+        &self,
+        limit: usize,
+        gone: &std::collections::HashSet<usize>,
+        mut f: impl FnMut(usize),
+    ) {
+        use std::sync::atomic::Ordering;
+        if gone.is_empty() || limit == 0 {
+            return;
+        }
+        let words = limit.div_ceil(64).min(self.bits.len());
+        for word_idx in 0..words {
+            let mut bits = self.bits[word_idx].load(Ordering::Acquire);
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let index = (word_idx << 6) | bit;
+                if index >= limit {
+                    break;
+                }
+                let ptr = self.raw.get(index).map_or(0, |c| c.load(Ordering::Acquire));
+                if ptr != 0 && gone.contains(&ptr) {
+                    f(index);
+                }
+            }
+        }
+    }
+}
+
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
@@ -91,6 +152,8 @@ pub(crate) struct HostHeap {
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
     kept: Vec<Mutex<Option<ID3D12Resource>>>,
+    /// Lock-free occupancy bitset + raw pointer shadow of `kept` for `unmake_released`.
+    kept_shadow: KeptShadow,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -551,6 +614,7 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
                 .collect(),
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
+            kept_shadow: KeptShadow::new(if sampler { 0 } else { slots_end as usize }),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
@@ -1242,16 +1306,17 @@ impl HostHeap {
                 .is_some_and(|r| gone.contains(&(r.as_raw() as usize)))
         };
         let mut n = [0u32, 0u32];
-        for index in 0..(self.count as usize).min(self.kept.len()) {
+        let limit = (self.count as usize).min(self.kept.len());
+        self.kept_shadow.for_each_matching(limit, gone, |index| {
             if !shows(index) {
-                continue;
+                return;
             }
             let _stripe = self.made_locks[index & (MADE_STRIPES - 1)]
                 .0
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if !shows(index) {
-                continue;
+                return;
             }
             self.unmake(index as u32);
             // A slot not counted made keeps what it shows past `unmake`: a null texture view, as the slot
@@ -1262,7 +1327,7 @@ impl HostHeap {
                 n[1] += 1;
             }
             n[0] += 1;
-        }
+        });
         n
     }
 
@@ -1457,8 +1522,12 @@ impl HostHeap {
         // next written.
         let from = (self.dynamic_base + at) as usize;
         let to = from + end.saturating_sub(at as usize);
-        for slot in self.kept.get(from..to).into_iter().flatten() {
-            let old = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        for (offset, slot) in self.kept.get(from..to).into_iter().flatten().enumerate() {
+            let old = {
+                let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                self.kept_shadow.set(from + offset, 0);
+                guard.take()
+            };
             if let Some(old) = old {
                 crate::host::retire(old);
             }
@@ -1541,12 +1610,18 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        use windows::core::Interface;
         #[cfg(feature = "diagnostics")]
         if let Some(resource) = &resource {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
         }
+        let raw = resource.as_ref().map_or(0, |r| r.as_raw() as usize);
         if let Some(slot) = self.kept.get(index as usize) {
-            let old = std::mem::replace(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()), resource);
+            let old = {
+                let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                self.kept_shadow.set(index as usize, raw);
+                std::mem::replace(&mut *guard, resource)
+            };
             // A running submission may still read the old resource through
             // this slot.
             if let Some(old) = old {
@@ -1564,11 +1639,13 @@ impl HostHeap {
         use windows::core::Interface;
         #[cfg(feature = "diagnostics")]
         crate::host::shown_after_let_go(resource, index, "kept by the slot");
+        let raw = resource.as_raw() as usize;
         if let Some(slot) = self.kept.get(index as usize) {
             let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
-            if kept.as_ref().is_some_and(|k| k.as_raw() == resource.as_raw()) {
+            if kept.as_ref().is_some_and(|k| k.as_raw() as usize == raw) {
                 return;
             }
+            self.kept_shadow.set(index as usize, raw);
             let old = kept.replace(resource.clone());
             drop(kept);
             // As in `keep`.
@@ -4684,5 +4761,32 @@ mod tests {
             assert!(buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, 0, 16, 0, true, 4096, uav));
             assert!(buffer_view_ok(DXGI_FORMAT_UNKNOWN, 0, 16, 16, false, 4096, uav));
         }
+    }
+
+    #[test]
+    fn kept_shadow_matches_only_occupied_target_slots_and_clears_without_leaks() {
+        use std::collections::HashSet;
+        use std::sync::atomic::Ordering;
+        let shadow = KeptShadow::new(200);
+        shadow.set(3, 0x1000);
+        shadow.set(64, 0x2000);
+        shadow.set(129, 0x1000);
+        shadow.set(190, 0x1000); // outside title limit 150
+
+        // Overwrite slot 3 with a new resource, then clear slot 129.
+        shadow.set(3, 0x3000);
+        shadow.set(129, 0);
+        assert_eq!(shadow.bits[129 >> 6].load(Ordering::Acquire) & (1u64 << (129 & 63)), 0);
+
+        let mut found = Vec::new();
+        let gone: HashSet<usize> = [0x1000usize, 0x3000usize].into_iter().collect();
+        shadow.for_each_matching(150, &gone, |idx| found.push(idx));
+        assert_eq!(found, vec![3]);
+
+        // Clearing remaining slots leaves every bitset word at zero.
+        shadow.set(3, 0);
+        shadow.set(64, 0);
+        shadow.set(190, 0);
+        assert!(shadow.bits.iter().all(|w| w.load(Ordering::Acquire) == 0));
     }
 }

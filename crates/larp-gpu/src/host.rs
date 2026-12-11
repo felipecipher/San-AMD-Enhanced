@@ -2179,7 +2179,8 @@ fn create() -> windows::core::Result<Host> {
         };
         let rdna2 = is_amd && crate::amdgen::rdna2_workarounds(generation, byte_offset_views);
         let rdna4 = is_amd && matches!(generation, Some(crate::amdgen::AmdGen::Rdna4));
-        crate::amdgen::set_host_generation(is_amd, generation);
+        crate::amdgen::set_host_generation(is_amd, generation, rdna2);
+        crate::hud_layout::refresh_active();
         if rdna2 {
             // Auto-enable RDNA 2 stability mitigations when RX 6000 (or fallback RDNA 2 path)
             // is detected and the user has not explicitly overridden them.
@@ -10672,11 +10673,13 @@ impl Host {
         }
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let card = self.card_before(runs, flown);
-        // Where the card's compare list goes: it is sent in an ExecuteCommandLists call of its
-        // own (below). Promoted to COPY_DEST by an earlier list of the same call, a buffer it
-        // reads as a root SRV is in an invalid state (debug layer id 538), which removes the
+        // Where the card's compare list goes: on RDNA 2 it is sent in an ExecuteCommandLists call
+        // of its own (below). Promoted to COPY_DEST by an earlier list of the same call, a buffer
+        // it reads as a root SRV is in an invalid state (debug layer id 538), which removes the
         // device on RDNA 2 right after entering the world (MrEikka/jaxe v2026.12.06.14, GPL-3.0).
-        let check_at = card.as_ref().and_then(|c| c.check.as_ref()).map(|_| lists.len());
+        let check_at = crate::amdgen::is_rdna2()
+            .then(|| card.as_ref().and_then(|c| c.check.as_ref()).map(|_| lists.len()))
+            .flatten();
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
@@ -10787,15 +10790,17 @@ impl Host {
         } else {
             vec![&lists[..]]
         };
-        // The compare list in a call of its own (see `check_at`).
+        // The compare list in a call of its own on RDNA 2 (see `check_at`).
         #[cfg(not(feature = "diagnostics"))]
-        let groups: Vec<&[Option<ID3D12CommandList>]> = if let Some(at) = check_at
+        let (groups_buf, groups_len): ([&[Option<ID3D12CommandList>]; 2], usize) = if let Some(at) = check_at
             && at > 0
         {
-            vec![&lists[..at], &lists[at..]]
+            ([&lists[..at], &lists[at..]], 2)
         } else {
-            vec![&lists[..]]
+            ([&lists[..], &[]], 1)
         };
+        #[cfg(not(feature = "diagnostics"))]
+        let groups = &groups_buf[..groups_len];
         crate::submitzones::to(crate::submitzones::Place::Sync);
         submitting(2, runs.len());
         crate::vmcalls::set(crate::vmcalls::Phase::Card);
@@ -13723,27 +13728,34 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-/// The swap chain's buffers: three, or what `LARP_SWAP_BUFFERS` asks (2 to
-/// 4). With frame generation two pictures or more are presented to each of
-/// the title's, and with two buffers a present of ours waited for a buffer
-/// to come free, under the presenting side's lock, which the title's present
-/// waits for (`crate::dlssfg`): the frame it ends waited with it.
+fn resolve_swap_buffers(override_count: Option<u32>, fg_enabled: bool) -> u32 {
+    override_count.unwrap_or(if fg_enabled { 3 } else { 2 })
+}
+
+/// The swap chain's buffers: 2 when frame generation is off, 3 when frame
+/// generation is enabled, or what `LARP_SWAP_BUFFERS` asks (2 to 4). With
+/// frame generation two pictures or more are presented to each of the
+/// title's, and with two buffers a present of ours waited for a buffer to
+/// come free (`crate::dlssfg`).
 fn buffers() -> u32 {
-    static BUFFERS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *BUFFERS.get_or_init(|| {
-        let asked = std::env::var("LARP_SWAP_BUFFERS").ok();
-        match asked.as_deref().map(str::trim).map(str::parse::<u32>) {
-            None => 3,
-            Some(Ok(n)) if (2..=4).contains(&n) => n,
-            Some(_) => {
+    static EXPLICIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let override_count = *EXPLICIT.get_or_init(|| {
+        let asked = std::env::var("LARP_SWAP_BUFFERS").ok()?;
+        let trimmed = asked.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        match trimmed.parse::<u32>() {
+            Ok(n) if (2..=4).contains(&n) => Some(n),
+            _ => {
                 tracing::warn!(
-                    "swap chain: LARP_SWAP_BUFFERS={} is not 2 to 4; 3 are made",
-                    asked.unwrap_or_default()
+                    "swap chain: LARP_SWAP_BUFFERS={asked} is not 2 to 4; using automatic buffer count"
                 );
-                3
+                None
             }
         }
-    })
+    });
+    resolve_swap_buffers(override_count, crate::dlssfg::active_or_asked())
 }
 
 /// Whether the swap chain was made to present without waiting for the
@@ -13771,6 +13783,7 @@ struct Presenter {
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
+    buffers: u32,
     copy: HostList,
     /// With presents sent ahead ([`late`]): a list for each
     /// present in the air, and the submission it last flew as (it is used
@@ -14372,25 +14385,27 @@ impl Host {
             };
         }
         let p = presenter.as_mut()?;
-        if (p.width, p.height, p.format) != (width, height, format) {
+        let wanted_buffers = buffers();
+        if (p.width, p.height, p.format, p.buffers) != (width, height, format, wanted_buffers) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
+                    .ResizeBuffers(wanted_buffers, width, height, format, swap_chain_flags())
             };
             match resized {
                 Ok(()) => {
-                    (p.width, p.height, p.format) = (width, height, format);
+                    (p.width, p.height, p.format, p.buffers) = (width, height, format, wanted_buffers);
                     crate::hdr::apply_swap_chain(&p.swap_chain, format);
                     tracing::info!(
                         width,
                         height,
                         format = format.0,
+                        buffers = wanted_buffers,
                         frame,
-                        "swap chain: buffers made again for another size or format"
+                        "swap chain: buffers made again for another size, format or count"
                     );
                     self.log_video_memory("right after the swap chain's buffers were made again");
                 }
@@ -14605,6 +14620,7 @@ impl Host {
             };
             OVERSIZED_SWAPCHAIN.store(oversized, Ordering::Relaxed);
             TEARING.store(!no_tearing && !oversized && asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
+            let buf_count = buffers();
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -14614,7 +14630,7 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: buffers(),
+                BufferCount: buf_count,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
@@ -14682,7 +14698,7 @@ impl Host {
                 height,
                 format = format.0,
                 tearing = TEARING.load(Ordering::Relaxed),
-                buffers = buffers(),
+                buffers = buf_count,
                 "swap chain: presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");
@@ -14691,6 +14707,7 @@ impl Host {
                 width,
                 height,
                 format,
+                buffers: buf_count,
                 copy,
                 ahead: Vec::new(),
                 hwnd,
@@ -15667,4 +15684,13 @@ fn pump() {
             DispatchMessageW(&message);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn swap_buffers_default_to_two_without_fg_and_three_with_fg() {
+    assert_eq!(resolve_swap_buffers(None, false), 2);
+    assert_eq!(resolve_swap_buffers(None, true), 3);
+    assert_eq!(resolve_swap_buffers(Some(4), false), 4);
+    assert_eq!(resolve_swap_buffers(Some(2), true), 2);
 }

@@ -52,8 +52,8 @@ cbuffer Record : register(b0) {
     uint records;
     uint args_offset;
     // Bit 0: a count buffer bounds the records. Bit 2: one dispatch,
-    // written as SPLIT records of at most 65,535 groups in x each. Bit 3:
-    // the check below.
+    // written as split_parts (bits 4..7, at least 2) records of at most
+    // 65,535 groups in x each. Bit 3: the check below.
     uint has_count;
     // (In the check: the program's tag.)
     uint count_offset;
@@ -69,7 +69,6 @@ static const uint BUDGET = 1u << 27;
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
-static const uint SPLIT = 4;
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
 // order, and every thread then reads whether its own record fitted. A
@@ -102,6 +101,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         eff_count = 0;
     }
     bool split = (has_count & 4u) != 0;
+    uint split_parts = max(has_count >> 4u, 2u);
     if ((has_count & 1u) != 0) {
         eff_count = min(eff_count, count_buf[count_offset / 4u]);
     }
@@ -139,7 +139,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint3 g = min(given, uint3(65535u, 65535u, 65535u));
         // In parts: one dimension, and not the garbage of an argument
         // nothing wrote.
-        if (split && g.y <= 1u && g.z <= 1u && given.x <= SPLIT * 65535u) {
+        if (split && g.y <= 1u && g.z <= 1u && given.x <= split_parts * 65535u) {
             g.x = given.x;
         }
         // x * y fits 32 bits; the whole count may not.
@@ -250,7 +250,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             groups = uint3(0, 0, 0);
         }
         if (split) {
-            for (uint part = 0; part < SPLIT; part++) {
+            for (uint part = 0; part < split_parts; part++) {
                 uint before = part * 65535u;
                 uint x = groups.x > before ? min(groups.x - before, 65535u) : 0u;
                 dst_args[dst_at + part * 3u] = x;
@@ -401,15 +401,27 @@ fn validate_layout(
 }
 
 /// The parts [`bound_split`] makes of a dispatch, the most groups of each,
-/// and the bytes between them.
-pub(crate) const SPLIT: u32 = 4;
+/// and the bytes between them: 2 on standard 16:9 (`NATIVE_OUTPUT` is `None`),
+/// 4 when an ultrawide / high-pixel `NATIVE_OUTPUT` can exceed `2 * PART` groups.
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
+
+pub(crate) fn split_parts_for(native: Option<(u32, u32)>) -> u32 {
+    match native {
+        Some((w, h)) if u64::from(w.div_ceil(16)) * u64::from(h.div_ceil(16)) * 8 > u64::from(2 * PART) => 4,
+        _ => 2,
+    }
+}
+
+#[inline]
+pub(crate) fn split_parts() -> u32 {
+    split_parts_for(larp_core::NATIVE_OUTPUT.get().copied())
+}
 
 /// Records, in `list`, the non-destructive clamp of the record at `src` of
 /// one dispatch that a program with a group base runs
 /// (`larp_shader::emit::USER_GROUP_BASE`), one of [`OVER`], into a
-/// device-local scratch buffer ([`record_clamp_at`]): [`SPLIT`]
+/// device-local scratch buffer ([`record_clamp_at`]): [`split_parts`]
 /// records follow each
 /// other in the scratch buffer, of which the first has the first [`PART`]
 /// groups in x and the next the ones after (empty if there are none). The
@@ -421,9 +433,10 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
     let spec = (2, 12, 1);
     validate_layout(spec, src.1, None)?;
     let (c, budget) = (clamp()?, list.budget()?);
-    let bytes = u64::from(SPLIT) * PART_BYTES;
+    let parts = split_parts();
+    let bytes = u64::from(parts) * PART_BYTES;
     let (dst, at) = list.indirect_slot(bytes)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
+    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS | (parts << 4)).then_some((dst, at))
 }
 
 /// Bits of the clamp's `has_count`.
@@ -738,5 +751,20 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::split_parts_for;
+
+    #[test]
+    fn split_is_two_on_standard_16_9_and_four_only_on_high_tile_native_outputs() {
+        assert_eq!(split_parts_for(None), 2);
+        assert_eq!(split_parts_for(Some((1920, 1200))), 2);
+        assert_eq!(split_parts_for(Some((2560, 1080))), 2);
+        assert_eq!(split_parts_for(Some((3440, 1440))), 4);
+        assert_eq!(split_parts_for(Some((5120, 1440))), 4);
+        assert_eq!(split_parts_for(Some((5120, 2160))), 4);
     }
 }

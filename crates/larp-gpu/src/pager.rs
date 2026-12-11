@@ -393,18 +393,20 @@ impl Locked {
     fn refuses(&self, extra: u64) -> bool {
         let used = self.used().wrapping_add(extra);
         let budget = self.budget();
-        let now_paused = paused_now();
-        let paused = || now_paused;
+        let own = OWN_BUDGET.load(Relaxed);
+        if own == 0 {
+            return used > budget;
+        }
         if used <= budget {
-            if LENDING.load(Relaxed) && !paused() {
+            if LENDING.load(Relaxed) && !paused_now() {
                 LENDING.store(false, Relaxed);
                 tracing::info!(loans = LOANS.load(Relaxed), in_use_mb = self.used() >> 20, budget_mb = budget >> 20, "streamed memory: the pause ended; no more lent past the budget");
             }
             return false;
         }
-        let own = OWN_BUDGET.load(Relaxed);
-        if own == 0 || !paused() || used > budget.saturating_add(PAUSE_LOAN).min(own) {
-            if LENDING.load(Relaxed) && !paused() {
+        let now_paused = paused_now();
+        if !now_paused || used > budget.saturating_add(PAUSE_LOAN).min(own) {
+            if LENDING.load(Relaxed) && !now_paused {
                 LENDING.store(false, Relaxed);
                 tracing::info!(loans = LOANS.load(Relaxed), in_use_mb = self.used() >> 20, budget_mb = budget >> 20, "streamed memory: the pause ended; no more lent past the budget");
             }

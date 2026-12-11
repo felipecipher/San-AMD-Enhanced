@@ -907,11 +907,13 @@ mod copy {
         let mut record_ns = 0u64;
         let mut buffers = Vec::new();
         let mut tokens = Vec::new();
+        let mut sq: Option<(u32, u32)> = None;
 
         for &place in &PLACES {
             if !SLOTS[place as usize].shown.load(Ordering::Acquire) {
                 continue;
             }
+            let sq = *sq.get_or_insert_with(|| squeeze_of(width, height));
             if let Some((buf, token)) = record_one(
                 host,
                 list,
@@ -920,6 +922,7 @@ mod copy {
                 texel,
                 width,
                 height,
+                sq,
                 place,
                 track_ring,
                 &mut gather_ns,
@@ -953,6 +956,7 @@ mod copy {
         texel: Texel,
         width: u32,
         height: u32,
+        sq: (u32, u32),
         place: Place,
         track_ring: bool,
         gather_ns: &mut u64,
@@ -962,7 +966,6 @@ mod copy {
     ) -> Option<(ID3D12Resource, Option<(Arc<AtomicU64>, u64)>)> {
         let lock_start = Instant::now();
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
-        let sq = squeeze_of(width, height);
         let output = (width, height, format.0, sq);
         let d = drawn.get_or_insert_with(|| Drawn {
             output,

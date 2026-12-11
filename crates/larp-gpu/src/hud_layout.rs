@@ -1,41 +1,25 @@
 //! Minimap / HUD placement and scale, applied before HUD composition.
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 static EDGES: AtomicBool = AtomicBool::new(false);
 static SCALE: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
-static LIVE: AtomicBool = AtomicBool::new(false);
-static ACTIVE_STAGE: AtomicU64 = AtomicU64::new(0);
-
-pub fn enable_live(stage: (u32, u32)) {
-    set_active_virtual_size(stage);
-    LIVE.store(true, Ordering::Release);
-}
-
-pub fn live() -> bool {
-    LIVE.load(Ordering::Acquire)
-}
-
-pub fn set_active_virtual_size(stage: (u32, u32)) {
-    ACTIVE_STAGE.store(u64::from(stage.0) | u64::from(stage.1) << 32, Ordering::Release);
-}
-
-pub fn active_virtual_size() -> Option<(u32, u32)> {
-    let value = ACTIVE_STAGE.load(Ordering::Acquire);
-    (value != 0).then_some((value as u32, (value >> 32) as u32))
-}
+static HUD_ACTIVE: AtomicBool = AtomicBool::new(false);
+static NATIVE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 pub fn ask_placement(value: f64) {
     EDGES.store(value == 1.0, Ordering::Relaxed);
+    refresh_active();
 }
 
 pub fn ask_scale(value: f64) {
     let value = if value.is_finite() { value.clamp(0.5, 1.5) as f32 } else { 1.0 };
     SCALE.store(value.to_bits(), Ordering::Relaxed);
+    refresh_active();
 }
 
 /// `LARP_EXPERIMENTAL_VIRTUAL_HUD=1`: the experimental virtual HUD, read
 /// once for the run. Every reader of the switch asks here, so all agree.
-pub fn virtual_hud() -> bool {
+fn virtual_hud() -> bool {
     static VIRTUAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *VIRTUAL.get_or_init(|| {
         let value = std::env::var("LARP_EXPERIMENTAL_VIRTUAL_HUD").ok();
@@ -47,10 +31,32 @@ fn virtual_hud_said(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1")
 }
 
+fn compute_active(has_native: bool, virtual_on: bool, edges: bool, scale: f32) -> bool {
+    has_native && !virtual_on && (edges || scale != 1.0)
+}
+
+/// Recomputes cached `NATIVE_ACTIVE` and `HUD_ACTIVE` flags so hot-path draw calls
+/// exit in a single relaxed atomic load on standard 16:9.
+pub(crate) fn refresh_active() {
+    let has_native = larp_core::NATIVE_OUTPUT.get().is_some();
+    NATIVE_ACTIVE.store(has_native, Ordering::Relaxed);
+    let on = compute_active(
+        has_native,
+        virtual_hud(),
+        EDGES.load(Ordering::Relaxed),
+        f32::from_bits(SCALE.load(Ordering::Relaxed)),
+    );
+    HUD_ACTIVE.store(on, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn has_native_output() -> bool {
+    NATIVE_ACTIVE.load(Ordering::Relaxed)
+}
+
+#[inline]
 pub(crate) fn active() -> bool {
-    !virtual_hud()
-        && larp_core::NATIVE_OUTPUT.get().is_some()
-        && (EDGES.load(Ordering::Relaxed) || f32::from_bits(SCALE.load(Ordering::Relaxed)) != 1.0)
+    HUD_ACTIVE.load(Ordering::Relaxed)
 }
 
 /// Virtual dimensions used for layout. A larger virtual surface makes the
@@ -72,20 +78,6 @@ pub(crate) fn virtual_size(output: (u32, u32), edges: bool, scale: f32) -> Optio
         return None;
     }
     Some((base_width.round() as u32, base_height.round() as u32))
-}
-
-/// Whether the screen-edge layout was selected for this run.
-pub fn selected_edges() -> bool {
-    EDGES.load(Ordering::Relaxed)
-}
-
-/// Read the choices fixed for this run before title initialization.
-pub fn selected_virtual_size(output: (u32, u32)) -> Option<(u32, u32)> {
-    virtual_size(
-        output,
-        EDGES.load(Ordering::Relaxed),
-        f32::from_bits(SCALE.load(Ordering::Relaxed)),
-    )
 }
 
 fn viewport_for(
@@ -173,5 +165,14 @@ mod tests {
         assert!(vp_21_9_centered.TopLeftX > 0.0);
         let vp_21_9_edges = viewport_for(base, (3440, 1440), true, 1.0, true).unwrap();
         assert_eq!(vp_21_9_edges.TopLeftX, 0.0);
+    }
+
+    #[test]
+    fn compute_active_is_off_for_16_9_and_default_ultrawide_until_edges_or_scale_set() {
+        assert!(!super::compute_active(false, false, true, 0.75));
+        assert!(!super::compute_active(true, false, false, 1.0));
+        assert!(super::compute_active(true, false, true, 1.0));
+        assert!(super::compute_active(true, false, false, 0.75));
+        assert!(!super::compute_active(true, true, true, 0.75));
     }
 }

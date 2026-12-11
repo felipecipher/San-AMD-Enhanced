@@ -344,6 +344,11 @@ pub fn generated_each() -> u32 {
     GENERATED_EACH.load(Relaxed)
 }
 
+/// True when frame generation is requested or currently running (including XeFG).
+pub(crate) fn active_or_asked() -> bool {
+    ASKED.load(Relaxed) != 0 || GENERATED_EACH.load(Relaxed) != 0 || crate::xefg::presents()
+}
+
 /// The generator that generates now.
 pub fn running() -> Option<Generator> {
     Generator::BOTH.into_iter().find(|g| g.index() as u32 + 1 == RUNNING.load(Relaxed))
@@ -1567,6 +1572,7 @@ fn switch(
 /// Pictures of ours are only queued here, for the pacer to show: the
 /// title's present never waits for a Present of ours, except where it
 /// returns false and a Present of ours is still under way.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn present(
     host: &Host,
     swap_chain: &IDXGISwapChain3,
