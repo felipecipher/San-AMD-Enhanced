@@ -65,6 +65,8 @@ Inherits the full upstream Rust runtime and RDNA optimization stack:
    - Pick **Series X** or **Series S**, **Output Resolution**, **FSR Quality**, and **Ray Tracing (`ON` / `OFF`)** — or click **RDNA 4 Recommended Preset** for a tuned 4K RX 9000 profile.
    - Before your first session *(or after a driver/game update)*, click **Warm Up Shaders & Pipelines** and let it reach 100% (`A game window will open briefly during GPU compilation and close automatically when done`).
    - Click **PLAY GAME**! You can adjust additional `F10` graphics or launcher options anytime under **Settings** (synced two-way with `data\7952987A\settings.ini`).
+   - **Native HDR10 (`LARP_HDR`):** Enable Windows HDR first, then turn on **Native HDR10 Output (`LARP_HDR`)** under **Settings**.
+     In-game, open **Settings > Display > HDR Calibration** and adjust the **Paper White** slider by one step to activate HDR.
 
 ---
 

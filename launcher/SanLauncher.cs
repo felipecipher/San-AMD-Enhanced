@@ -2790,7 +2790,17 @@ public class SanLauncherWindow : Window
                 if (MatchesFilter(filter, "Skip Empty Command Lists LARP_SKIP_EMPTY_LISTS", "", ""))
                 { card2.Children.Add(MakeToggleRow("Skip Empty Command Lists (LARP_SKIP_EMPTY_LISTS)", skipEmpty, delegate(bool b) { skipEmpty = b; SaveLauncherConfig(); })); c2Count++; }
                 if (MatchesFilter(filter, "Native HDR10 Output LARP_HDR", "", ""))
-                { card2.Children.Add(MakeToggleRow("Native HDR10 Output (LARP_HDR)", hdrEnabled, delegate(bool b) { hdrEnabled = b; SaveLauncherConfig(); })); c2Count++; }
+                {
+                    string hdrTip = "Enable Windows HDR first. In-game, open Settings > Display > HDR Calibration and adjust the Paper White slider by one step to activate HDR.";
+                    FrameworkElement hdrRow = (FrameworkElement)MakeToggleRow("Native HDR10 Output (LARP_HDR)", hdrEnabled, delegate(bool b) { hdrEnabled = b; SaveLauncherConfig(); });
+                    hdrRow.ToolTip = hdrTip;
+                    ToolTipService.SetInitialShowDelay(hdrRow, 150);
+                    card2.Children.Add(hdrRow);
+                    TextBlock hdrNote = new TextBlock { Text = hdrTip, FontSize = 11.5, Margin = new Thickness(0, 2, 56, 2), TextWrapping = TextWrapping.Wrap };
+                    hdrNote.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
+                    card2.Children.Add(hdrNote);
+                    c2Count++;
+                }
                 if (MatchesFilter(filter, "Dynamic VRAM Governor LARP_DYNAMIC_VRAM", "", ""))
                 { card2.Children.Add(MakeToggleRow("Dynamic VRAM Governor 8-10 GB (LARP_DYNAMIC_VRAM)", dynamicVram, delegate(bool b) { dynamicVram = b; SaveLauncherConfig(); })); c2Count++; }
                 if (MatchesFilter(filter, "Startup Performance Overlay LARP_PERF_OVERLAY", "", ""))
