@@ -24,6 +24,7 @@ mod amdgen;
 mod askwhy;
 mod texheap;
 mod barriers;
+mod bindfast;
 mod byteviews;
 mod pix;
 mod made;

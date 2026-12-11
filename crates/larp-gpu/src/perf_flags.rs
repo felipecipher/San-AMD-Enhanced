@@ -79,3 +79,27 @@ pub(crate) fn opt_skip_empty_lists() -> bool {
         on
     })
 }
+
+#[inline]
+pub(crate) fn root_share() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_ROOT_SHARE", "share host root signatures by serialized blob")
+}
+
+#[inline]
+pub(crate) fn draw_dedup() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_DRAW_DEDUP", "draw state, root-constant delta, and refresh deduplication")
+}
+
+#[inline]
+pub(crate) fn picks_same() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_PICKS_SAME", "leave unchanged buffer-view picks in place")
+}
+
+#[inline]
+pub(crate) fn bind_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_BIND_FAST", "per-list pipeline note and COM-keep deduplication")
+}
