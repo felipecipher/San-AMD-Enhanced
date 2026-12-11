@@ -35,10 +35,17 @@ Name: "desktopicon"; Description: "Create a Desktop shortcut"; GroupDescription:
 
 [Files]
 Source: "..\stage\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\stage\bin\D3D12\D3D12Core.dll"; DestDir: "{app}\bin\D3D12"; Flags: ignoreversion
+Source: "..\stage\bin\D3D12\d3d12SDKLayers.dll"; DestDir: "{app}\bin\D3D12"; Flags: ignoreversion
 
 [Dirs]
+Name: "{app}\bin\D3D12"
 Name: "{app}\cache"
 Name: "{app}\data"
+
+[InstallDelete]
+Type: files; Name: "{app}\bin\D3D12Core.dll"
+Type: files; Name: "{app}\bin\d3d12SDKLayers.dll"
 
 [Icons]
 Name: "{group}\San AMD-Enhanced"; Filename: "{app}\SanLauncher.exe"

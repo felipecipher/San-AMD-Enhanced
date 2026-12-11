@@ -88,6 +88,62 @@ public class SanLauncherWindow : Window
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GlobalMemoryStatusEx([In, Out] MEMORYSTATUSEX lpBuffer);
 
+    [DllImport("dxgi.dll", PreserveSig = true)]
+    private static extern int CreateDXGIFactory1(ref Guid riid, out IntPtr ppFactory);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct DXGI_ADAPTER_DESC1
+    {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+        public string Description;
+        public uint VendorId;
+        public uint DeviceId;
+        public uint SubSysId;
+        public uint Revision;
+        public UIntPtr DedicatedVideoMemory;
+        public UIntPtr DedicatedSystemMemory;
+        public UIntPtr SharedSystemMemory;
+        public uint AdapterLuidLow;
+        public int AdapterLuidHigh;
+        public uint Flags;
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int DxgiEnumAdapterByGpuPreferenceDelegate(
+        IntPtr factory, uint adapter, uint gpuPreference, ref Guid riid, out IntPtr ppvAdapter);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int DxgiEnumAdapters1Delegate(IntPtr factory, uint adapter, out IntPtr ppAdapter);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int DxgiGetDesc1Delegate(IntPtr adapter, out DXGI_ADAPTER_DESC1 pDesc);
+
+    private sealed class DxgiAdapterInfo
+    {
+        public string Name;
+        public int VendorId;
+        public int DeviceId;
+        public ulong VramMb;
+        public uint LuidLow;
+        public int LuidHigh;
+        public int EnumOrder;
+        public bool IsLikelyIntegrated;
+
+        public string OverrideId
+        {
+            get
+            {
+                return VendorId.ToString("x4", CultureInfo.InvariantCulture) + ":" +
+                       DeviceId.ToString("x4", CultureInfo.InvariantCulture);
+            }
+        }
+    }
+
+    private const uint DXGI_ADAPTER_FLAG_SOFTWARE = 2u;
+    private const uint DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE = 2u;
+    private const int ExpectedAgilitySdkVersionFallback = 620;
+    private const string ExpectedAgilityPackageVersion = "1.620.2";
+
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
     private class MEMORYSTATUSEX
     {
@@ -114,6 +170,8 @@ public class SanLauncherWindow : Window
     private readonly string settingsIniPath;
 
     // Detected GPU & system memory metadata
+    private readonly List<DxgiAdapterInfo> detectedAdapters = new List<DxgiAdapterInfo>();
+    private string selectedAdapter = "Auto";
     private string detectedGpuName = "DirectX 12 GPU";
     private int detectedVendorId = 0;
     private int detectedDeviceId = 0;
@@ -183,6 +241,7 @@ public class SanLauncherWindow : Window
 
     // Auto-download DLL state
     private bool dllDownloadRunning = false;
+    private bool d3dAutoRepairAttempted = false;
 
     // Auto-updater state
     private bool updateCheckRunning = false;
@@ -204,6 +263,7 @@ public class SanLauncherWindow : Window
     private string activeTab = "Play";
 
     // Play page controls
+    private TextBlock lblPlayGpuName;
     private TextBlock lblPlaySummary;
     private TextBlock lblPlayReBar;
     private TextBlock lblPlayGameStatus;
@@ -227,6 +287,7 @@ public class SanLauncherWindow : Window
     // Setup page controls
     private TextBox txtGameDir;
     private TextBlock lblResolvedExe;
+    private ComboBox cmbSetupAdapter;
     private StackPanel pnlChecks;
     private TextBlock lblSetupCacheSize;
     private TextBlock lblSetupFeedback;
@@ -409,9 +470,9 @@ public class SanLauncherWindow : Window
         cfgPath = System.IO.Path.Combine(baseDir, "launcher.cfg");
         settingsIniPath = System.IO.Path.Combine(baseDir, "data", "7952987A", "settings.ini");
 
-        DetectGpuHardware();
         DetectSystemMemory();
         LoadLauncherConfig();
+        DetectGpuHardware();
         AutoValidateOrLocateGameExe();
         LoadSettingsIni();
         ApplySilentDefaultsIfUnset();
@@ -600,17 +661,356 @@ public class SanLauncherWindow : Window
         catch { }
     }
 
-    private void DetectGpuHardware()
+    private static bool IsLikelyIntegratedGpuName(string name, int vendorId, ulong vramMb)
     {
+        if (string.IsNullOrEmpty(name)) return false;
+        string lower = name.ToLowerInvariant();
+        if (lower.Contains("microsoft basic") || lower.Contains("llvmpipe") || lower.Contains("warp"))
+            return true;
+
+        if (vendorId == 0x1002)
+        {
+            // Discrete AMD GPUs always carry RX / Pro / Vega / VII / W-series / XT / XTX branding or >= 6 GB dedicated VRAM
+            // unless explicitly named as generic APU integrated graphics ("AMD Radeon(TM) Graphics").
+            if (lower.Contains("rx ") || lower.Contains("radeon pro") || lower.Contains("radeon vii"))
+                return false;
+            if (lower == "amd radeon(tm) graphics" || lower == "amd radeon graphics" ||
+                lower.Contains("radeon(tm) graphics") || lower.Contains("radeon graphics") ||
+                lower.Contains("vega ") || lower.Contains("780m") || lower.Contains("760m") ||
+                lower.Contains("740m") || lower.Contains("680m") || lower.Contains("660m") ||
+                lower.Contains("890m") || lower.Contains("880m") || lower.Contains("860m"))
+                return true;
+            if (vramMb > 0 && vramMb < 4096)
+                return true;
+            return false;
+        }
+
+        if (vendorId == 0x8086)
+        {
+            if (lower.Contains("arc ") || lower.Contains("arc("))
+                return false;
+            if (lower.Contains("uhd") || lower.Contains("iris") || lower.Contains("hd graphics"))
+                return true;
+        }
+
+        return vramMb > 0 && vramMb < 2048;
+    }
+
+    private static int GetAdapterAutoRankTier(DxgiAdapterInfo a)
+    {
+        if (!a.IsLikelyIntegrated && a.VendorId == 0x1002 && a.VramMb >= 4096)
+            return 3; // Preferred: discrete AMD GPU with >= 4 GB VRAM
+        if (!a.IsLikelyIntegrated && a.VramMb >= 4096)
+            return 2; // Discrete non-AMD GPU with >= 4 GB VRAM
+        if (!a.IsLikelyIntegrated)
+            return 1; // Other discrete hardware GPU
+        return 0;     // Integrated GPU
+    }
+
+    private static int CompareAdaptersForAutoSelect(DxgiAdapterInfo x, DxgiAdapterInfo y)
+    {
+        int tx = GetAdapterAutoRankTier(x);
+        int ty = GetAdapterAutoRankTier(y);
+        if (tx != ty) return ty.CompareTo(tx);
+
+        if (x.VramMb != y.VramMb) return y.VramMb.CompareTo(x.VramMb);
+
+        bool xAmd = (x.VendorId == 0x1002);
+        bool yAmd = (y.VendorId == 0x1002);
+        if (xAmd != yAmd) return yAmd.CompareTo(xAmd);
+
+        return x.EnumOrder.CompareTo(y.EnumOrder);
+    }
+
+    private static string ReadNullTerminated(string s)
+    {
+        if (string.IsNullOrEmpty(s)) return "";
+        int nul = s.IndexOf('\0');
+        return (nul >= 0 ? s.Substring(0, nul) : s).Trim();
+    }
+
+    private static bool TryReadDxgiAdapter(IntPtr adapterPtr, int enumOrder, out DxgiAdapterInfo info)
+    {
+        info = null;
+        try
+        {
+            IntPtr vtbl = Marshal.ReadIntPtr(adapterPtr);
+            IntPtr getDesc1Ptr = Marshal.ReadIntPtr(vtbl, 10 * IntPtr.Size); // IDXGIAdapter1::GetDesc1
+            DxgiGetDesc1Delegate getDesc1 = (DxgiGetDesc1Delegate)Marshal.GetDelegateForFunctionPointer(
+                getDesc1Ptr, typeof(DxgiGetDesc1Delegate));
+
+            DXGI_ADAPTER_DESC1 desc;
+            int hr = getDesc1(adapterPtr, out desc);
+            if (hr < 0) return false;
+
+            // Skip software/WARP adapters
+            if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0)
+                return false;
+
+            string name = ReadNullTerminated(desc.Description);
+            if (string.IsNullOrEmpty(name))
+                name = "DirectX 12 GPU";
+
+            int ven = unchecked((int)desc.VendorId);
+            int dev = unchecked((int)desc.DeviceId);
+            ulong vramMb = ((ulong)desc.DedicatedVideoMemory) / (1024UL * 1024UL);
+
+            info = new DxgiAdapterInfo
+            {
+                Name = name,
+                VendorId = ven,
+                DeviceId = dev,
+                VramMb = vramMb,
+                LuidLow = desc.AdapterLuidLow,
+                LuidHigh = desc.AdapterLuidHigh,
+                EnumOrder = enumOrder,
+                IsLikelyIntegrated = IsLikelyIntegratedGpuName(name, ven, vramMb)
+            };
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void EnumerateDxgiAdapters()
+    {
+        detectedAdapters.Clear();
+        HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        Guid iidFactory6 = new Guid("c1b6694f-ff09-44a9-b03c-77900a0a1d17");
+        Guid iidFactory1 = new Guid("770aae78-f26f-4dba-a829-253c83d1b387");
+        Guid iidAdapter1 = new Guid("29038f61-3839-4626-91fd-086879011a05");
+
+        IntPtr factory6Ptr = IntPtr.Zero;
+        try
+        {
+            if (CreateDXGIFactory1(ref iidFactory6, out factory6Ptr) >= 0 && factory6Ptr != IntPtr.Zero)
+            {
+                IntPtr vtbl = Marshal.ReadIntPtr(factory6Ptr);
+                IntPtr enumByPrefPtr = Marshal.ReadIntPtr(vtbl, 29 * IntPtr.Size); // IDXGIFactory6::EnumAdapterByGpuPreference
+                DxgiEnumAdapterByGpuPreferenceDelegate enumByPref =
+                    (DxgiEnumAdapterByGpuPreferenceDelegate)Marshal.GetDelegateForFunctionPointer(
+                        enumByPrefPtr, typeof(DxgiEnumAdapterByGpuPreferenceDelegate));
+
+                uint idx = 0;
+                while (true)
+                {
+                    IntPtr adapterPtr = IntPtr.Zero;
+                    int hr = enumByPref(factory6Ptr, idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, ref iidAdapter1, out adapterPtr);
+                    if (hr < 0 || adapterPtr == IntPtr.Zero)
+                        break;
+                    try
+                    {
+                        DxgiAdapterInfo info;
+                        if (TryReadDxgiAdapter(adapterPtr, (int)idx, out info))
+                        {
+                            string luidKey = info.LuidHigh.ToString("x8", CultureInfo.InvariantCulture) + ":" +
+                                             info.LuidLow.ToString("x8", CultureInfo.InvariantCulture);
+                            if (seen.Add(luidKey))
+                                detectedAdapters.Add(info);
+                        }
+                    }
+                    finally
+                    {
+                        Marshal.Release(adapterPtr);
+                    }
+                    idx++;
+                }
+            }
+        }
+        catch { }
+        finally
+        {
+            if (factory6Ptr != IntPtr.Zero)
+            {
+                try { Marshal.Release(factory6Ptr); } catch { }
+            }
+        }
+
+        // Fallback to IDXGIFactory1::EnumAdapters1 if IDXGIFactory6 yielded no hardware adapters
+        if (detectedAdapters.Count == 0)
+        {
+            IntPtr factory1Ptr = IntPtr.Zero;
+            try
+            {
+                if (CreateDXGIFactory1(ref iidFactory1, out factory1Ptr) >= 0 && factory1Ptr != IntPtr.Zero)
+                {
+                    IntPtr vtbl = Marshal.ReadIntPtr(factory1Ptr);
+                    IntPtr enumAdapters1Ptr = Marshal.ReadIntPtr(vtbl, 12 * IntPtr.Size); // IDXGIFactory1::EnumAdapters1
+                    DxgiEnumAdapters1Delegate enumAdapters1 =
+                        (DxgiEnumAdapters1Delegate)Marshal.GetDelegateForFunctionPointer(
+                            enumAdapters1Ptr, typeof(DxgiEnumAdapters1Delegate));
+
+                    uint idx = 0;
+                    while (true)
+                    {
+                        IntPtr adapterPtr = IntPtr.Zero;
+                        int hr = enumAdapters1(factory1Ptr, idx, out adapterPtr);
+                        if (hr < 0 || adapterPtr == IntPtr.Zero)
+                            break;
+                        try
+                        {
+                            DxgiAdapterInfo info;
+                            if (TryReadDxgiAdapter(adapterPtr, (int)idx, out info))
+                            {
+                                string luidKey = info.LuidHigh.ToString("x8", CultureInfo.InvariantCulture) + ":" +
+                                                 info.LuidLow.ToString("x8", CultureInfo.InvariantCulture);
+                                if (seen.Add(luidKey))
+                                    detectedAdapters.Add(info);
+                            }
+                        }
+                        finally
+                        {
+                            Marshal.Release(adapterPtr);
+                        }
+                        idx++;
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (factory1Ptr != IntPtr.Zero)
+                {
+                    try { Marshal.Release(factory1Ptr); } catch { }
+                }
+            }
+        }
+    }
+
+    private void DetectResizableBarForAdapter(int ven, int dev)
+    {
+        detectedReBarState = "tip";
+        detectedReBarStatus = "Resizable BAR: Unverified (ensure Above 4G Decoding & ReBAR / SAM is enabled in BIOS)";
         try
         {
             using (RegistryKey root = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"))
             {
                 if (root == null) return;
-                string fallbackName = "DirectX 12 GPU";
-                int fallbackVen = 0, fallbackDev = 0;
-                ulong fallbackVram = 0;
-                string fallbackSub = null;
+                foreach (string sub in root.GetSubKeyNames())
+                {
+                    if (sub.Length != 4) continue;
+                    using (RegistryKey k = root.OpenSubKey(sub))
+                    {
+                        if (k == null) continue;
+                        string matchId = k.GetValue("MatchingDeviceId") as string;
+                        if (string.IsNullOrEmpty(matchId)) continue;
+                        int rVen, rDev;
+                        ParsePciIds(matchId, out rVen, out rDev);
+                        if (rVen == ven && rDev == dev)
+                        {
+                            DetectResizableBarStatus(k, ven);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        catch { }
+    }
+
+    private void ApplySelectedGpuMetadata()
+    {
+        if (detectedAdapters.Count == 0)
+            return;
+
+        DxgiAdapterInfo chosen = null;
+        if (!string.IsNullOrEmpty(selectedAdapter) && !string.Equals(selectedAdapter, "Auto", StringComparison.OrdinalIgnoreCase))
+        {
+            for (int i = 0; i < detectedAdapters.Count; i++)
+            {
+                if (string.Equals(detectedAdapters[i].OverrideId, selectedAdapter, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(detectedAdapters[i].Name, selectedAdapter, StringComparison.OrdinalIgnoreCase))
+                {
+                    chosen = detectedAdapters[i];
+                    break;
+                }
+            }
+        }
+
+        if (chosen == null)
+        {
+            List<DxgiAdapterInfo> ranked = new List<DxgiAdapterInfo>(detectedAdapters);
+            ranked.Sort(CompareAdaptersForAutoSelect);
+            chosen = ranked[0];
+        }
+
+        detectedGpuName = chosen.Name;
+        detectedVendorId = chosen.VendorId;
+        detectedDeviceId = chosen.DeviceId;
+        detectedVramMb = chosen.VramMb;
+        DetectResizableBarForAdapter(chosen.VendorId, chosen.DeviceId);
+    }
+
+    private ComboChoice[] BuildAdapterChoices()
+    {
+        List<ComboChoice> list = new List<ComboChoice>();
+        list.Add(new ComboChoice("Auto", "Auto (High-Performance Discrete GPU)"));
+        for (int i = 0; i < detectedAdapters.Count; i++)
+        {
+            DxgiAdapterInfo a = detectedAdapters[i];
+            string vramTxt = a.VramMb >= 1024
+                ? (Math.Round(a.VramMb / 1024.0, 1).ToString("0.#", CultureInfo.InvariantCulture) + " GB VRAM")
+                : (a.VramMb.ToString(CultureInfo.InvariantCulture) + " MB VRAM");
+            string kindTag = a.IsLikelyIntegrated ? " [iGPU]" : "";
+            list.Add(new ComboChoice(a.OverrideId, a.Name + " (" + vramTxt + ")" + kindTag));
+        }
+        return list.ToArray();
+    }
+
+    private static void EnsureWindowsHighPerformanceGpuPreference(string larpExePath)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(larpExePath)) return;
+            string fullPath = System.IO.Path.GetFullPath(larpExePath);
+            using (RegistryKey key = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\DirectX\UserGpuPreferences"))
+            {
+                if (key == null) return;
+                string existing = key.GetValue(fullPath) as string;
+                List<string> preserved = new List<string>();
+                if (!string.IsNullOrEmpty(existing))
+                {
+                    string[] parts = existing.Split(new char[] { ';' }, StringSplitOptions.RemoveEmptyEntries);
+                    for (int i = 0; i < parts.Length; i++)
+                    {
+                        string token = parts[i].Trim();
+                        if (token.Length == 0) continue;
+                        if (token.StartsWith("GpuPreference=", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        preserved.Add(token);
+                    }
+                }
+                preserved.Add("GpuPreference=2");
+                string updated = string.Join(";", preserved.ToArray()) + ";";
+                key.SetValue(fullPath, updated, RegistryValueKind.String);
+            }
+        }
+        catch { }
+    }
+
+    private void DetectGpuHardware()
+    {
+        EnumerateDxgiAdapters();
+        if (detectedAdapters.Count > 0)
+        {
+            ApplySelectedGpuMetadata();
+            return;
+        }
+
+        // Last-resort registry fallback only if DXGI returned zero hardware adapters
+        try
+        {
+            using (RegistryKey root = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"))
+            {
+                if (root == null) return;
+                string bestName = "DirectX 12 GPU";
+                int bestVen = 0, bestDev = 0;
+                ulong bestVram = 0;
+                int bestScore = -1;
+                string bestSub = null;
 
                 foreach (string sub in root.GetSubKeyNames())
                 {
@@ -627,51 +1027,38 @@ public class SanLauncherWindow : Window
                             ParsePciIds(matchId, out ven, out dev);
                         if (ven == 0)
                         {
-                            string[] hwIds = k.GetValue("HardwareInformation.BiosString") as string[];
-                            if (hwIds == null)
-                            {
-                                string infSec = k.GetValue("InfSection") as string;
-                                if (!string.IsNullOrEmpty(infSec) && infSec.IndexOf("AMDGPU", StringComparison.OrdinalIgnoreCase) >= 0)
-                                    ven = 0x1002;
-                            }
+                            string infSec = k.GetValue("InfSection") as string;
+                            if (!string.IsNullOrEmpty(infSec) && infSec.IndexOf("AMDGPU", StringComparison.OrdinalIgnoreCase) >= 0)
+                                ven = 0x1002;
                         }
                         ulong vram = ReadRegistryVramMb(k);
-
-                        if (name.IndexOf("RX ", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                            name.IndexOf("Radeon", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                            name.IndexOf("Arc", StringComparison.OrdinalIgnoreCase) >= 0)
+                        bool igpu = IsLikelyIntegratedGpuName(name, ven, vram);
+                        int score = (!igpu && ven == 0x1002 && vram >= 4096) ? 3 : ((!igpu && vram >= 4096) ? 2 : (!igpu ? 1 : 0));
+                        if (score > bestScore || (score == bestScore && vram > bestVram))
                         {
-                            detectedGpuName = name;
-                            detectedVendorId = ven;
-                            detectedDeviceId = dev;
-                            detectedVramMb = vram;
-                            DetectResizableBarStatus(k, ven);
-                            return;
-                        }
-                        if (name.IndexOf("Basic", StringComparison.OrdinalIgnoreCase) < 0)
-                        {
-                            fallbackName = name;
-                            fallbackVen = ven;
-                            fallbackDev = dev;
-                            fallbackVram = vram;
-                            fallbackSub = sub;
+                            bestScore = score;
+                            bestName = name;
+                            bestVen = ven;
+                            bestDev = dev;
+                            bestVram = vram;
+                            bestSub = sub;
                         }
                     }
                 }
-                detectedGpuName = fallbackName;
-                detectedVendorId = fallbackVen;
-                detectedDeviceId = fallbackDev;
-                detectedVramMb = fallbackVram;
-                if (fallbackSub != null)
+                detectedGpuName = bestName;
+                detectedVendorId = bestVen;
+                detectedDeviceId = bestDev;
+                detectedVramMb = bestVram;
+                if (bestSub != null)
                 {
-                    using (RegistryKey fk = root.OpenSubKey(fallbackSub))
+                    using (RegistryKey fk = root.OpenSubKey(bestSub))
                     {
-                        DetectResizableBarStatus(fk, fallbackVen);
+                        DetectResizableBarStatus(fk, bestVen);
                     }
                 }
                 else
                 {
-                    DetectResizableBarStatus(null, fallbackVen);
+                    DetectResizableBarStatus(null, bestVen);
                 }
             }
         }
@@ -734,6 +1121,191 @@ public class SanLauncherWindow : Window
         }
         detail = "Upscaler DLL " + (string.IsNullOrEmpty(dllVerStr) ? "3.1" : dllVerStr) + " (FSR 3.1 fallback)";
         return "AMD FSR 3.1";
+    }
+
+    // ==================== PE & AGILITY SDK VERSION INSPECTION ====================
+    private static int RvaToPeOffset(byte[] b, int numSec, int secOff, uint rva)
+    {
+        for (int i = 0; i < numSec; i++)
+        {
+            int s = secOff + (i * 40);
+            if (s + 40 > b.Length) break;
+            uint va = BitConverter.ToUInt32(b, s + 12);
+            uint vs = BitConverter.ToUInt32(b, s + 8);
+            uint rawSize = BitConverter.ToUInt32(b, s + 16);
+            uint rawAddr = BitConverter.ToUInt32(b, s + 20);
+            uint span = Math.Max(vs, rawSize);
+            if (rva >= va && rva < va + span)
+            {
+                long off = (long)rawAddr + (rva - va);
+                if (off >= 0 && off < b.Length) return (int)off;
+            }
+        }
+        return -1;
+    }
+
+    private static bool TryInspectPeExportUInt32(string path, string exportName, out bool isX64, out uint exportedVal)
+    {
+        isX64 = false;
+        exportedVal = 0;
+        try
+        {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return false;
+            byte[] b = File.ReadAllBytes(path);
+            if (b.Length < 0x100) return false;
+            if (b[0] != 0x4D || b[1] != 0x5A) return false; // MZ
+            int pe = BitConverter.ToInt32(b, 0x3C);
+            if (pe < 0 || pe + 24 > b.Length) return false;
+            if (BitConverter.ToUInt32(b, pe) != 0x00004550) return false; // PE\0\0
+
+            ushort machine = BitConverter.ToUInt16(b, pe + 4);
+            isX64 = (machine == 0x8664);
+            ushort numSec = BitConverter.ToUInt16(b, pe + 6);
+            ushort optSize = BitConverter.ToUInt16(b, pe + 20);
+            int optOff = pe + 24;
+            if (optOff + optSize > b.Length || optSize < 120) return false;
+
+            ushort optMagic = BitConverter.ToUInt16(b, optOff);
+            int dataDirOff = (optMagic == 0x020B) ? (optOff + 112) : (optOff + 96);
+            if (dataDirOff + 8 > b.Length) return false;
+            uint expRva = BitConverter.ToUInt32(b, dataDirOff);
+            if (expRva == 0) return false;
+
+            int secOff = optOff + optSize;
+            int eo = RvaToPeOffset(b, numSec, secOff, expRva);
+            if (eo < 0 || eo + 40 > b.Length) return false;
+
+            uint numNames = BitConverter.ToUInt32(b, eo + 24);
+            uint funcsRva = BitConverter.ToUInt32(b, eo + 28);
+            uint namesRva = BitConverter.ToUInt32(b, eo + 32);
+            uint ordsRva = BitConverter.ToUInt32(b, eo + 36);
+
+            int funcsOff = RvaToPeOffset(b, numSec, secOff, funcsRva);
+            int namesOff = RvaToPeOffset(b, numSec, secOff, namesRva);
+            int ordsOff = RvaToPeOffset(b, numSec, secOff, ordsRva);
+            if (funcsOff < 0 || namesOff < 0 || ordsOff < 0) return false;
+
+            for (uint i = 0; i < numNames; i++)
+            {
+                int nPos = namesOff + (int)(i * 4);
+                int oPos = ordsOff + (int)(i * 2);
+                if (nPos + 4 > b.Length || oPos + 2 > b.Length) break;
+
+                uint nrva = BitConverter.ToUInt32(b, nPos);
+                int noff = RvaToPeOffset(b, numSec, secOff, nrva);
+                if (noff < 0) continue;
+
+                int end = noff;
+                while (end < b.Length && b[end] != 0) end++;
+                string name = Encoding.ASCII.GetString(b, noff, end - noff);
+                if (!string.Equals(name, exportName, StringComparison.Ordinal)) continue;
+
+                ushort ord = BitConverter.ToUInt16(b, oPos);
+                int fPos = funcsOff + (ord * 4);
+                if (fPos + 4 > b.Length) return false;
+                uint frva = BitConverter.ToUInt32(b, fPos);
+                int foff = RvaToPeOffset(b, numSec, secOff, frva);
+                if (foff < 0 || foff + 4 > b.Length) return false;
+
+                exportedVal = BitConverter.ToUInt32(b, foff);
+                return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    private int GetExpectedAgilitySdkVersion()
+    {
+        try
+        {
+            string larpExe = System.IO.Path.Combine(baseDir, "bin", "larp.exe");
+            bool isX64;
+            uint sdkVer;
+            if (TryInspectPeExportUInt32(larpExe, "D3D12SDKVersion", out isX64, out sdkVer) && sdkVer >= 600 && sdkVer < 10000)
+                return (int)sdkVer;
+        }
+        catch { }
+        return ExpectedAgilitySdkVersionFallback;
+    }
+
+    private void InspectAgilitySdk(out bool ok, out bool mismatch, out string checkLabel, out string versionTag)
+    {
+        int expectedSdk = GetExpectedAgilitySdkVersion();
+        string d3dDir = System.IO.Path.Combine(baseDir, "bin", "D3D12");
+        string coreDll = System.IO.Path.Combine(d3dDir, "D3D12Core.dll");
+        string layersDll = System.IO.Path.Combine(d3dDir, "d3d12SDKLayers.dll");
+
+        mismatch = false;
+        versionTag = "missing";
+
+        if (!File.Exists(coreDll))
+        {
+            ok = false;
+            checkLabel = "D3D12 Agility SDK " + ExpectedAgilityPackageVersion + " (bin\\D3D12\\D3D12Core.dll missing)";
+            return;
+        }
+
+        string fileVerText = "unknown";
+        int maj = 0, min = 0, bld = 0;
+        try
+        {
+            FileVersionInfo fvi = FileVersionInfo.GetVersionInfo(coreDll);
+            maj = fvi.FileMajorPart;
+            min = fvi.FileMinorPart;
+            bld = fvi.FileBuildPart;
+            fileVerText = !string.IsNullOrEmpty(fvi.FileVersion)
+                ? fvi.FileVersion.Trim()
+                : (maj + "." + min + "." + bld + "." + fvi.FilePrivatePart);
+        }
+        catch { }
+
+        bool coreX64;
+        uint coreSdkVer;
+        bool hasSdkExport = TryInspectPeExportUInt32(coreDll, "D3D12SDKVersion", out coreX64, out coreSdkVer);
+        versionTag = fileVerText + (hasSdkExport ? ("/sdk" + coreSdkVer) : "");
+
+        bool layersPresent = File.Exists(layersDll);
+        bool layersX64 = false;
+        if (layersPresent)
+        {
+            uint unused;
+            TryInspectPeExportUInt32(layersDll, "D3D12SDKVersion", out layersX64, out unused);
+            if (!layersX64)
+            {
+                try
+                {
+                    byte[] lb = File.ReadAllBytes(layersDll);
+                    if (lb.Length >= 0x100 && lb[0] == 0x4D && lb[1] == 0x5A)
+                    {
+                        int pe = BitConverter.ToInt32(lb, 0x3C);
+                        if (pe >= 0 && pe + 6 <= lb.Length)
+                            layersX64 = (BitConverter.ToUInt16(lb, pe + 4) == 0x8664);
+                    }
+                }
+                catch { }
+            }
+        }
+
+        bool fviOk = (maj == 1 && min == expectedSdk && bld >= 2);
+        bool sdkOk = hasSdkExport && (coreSdkVer == (uint)expectedSdk);
+
+        if (!coreX64 || !sdkOk || !fviOk || !layersPresent || !layersX64)
+        {
+            ok = false;
+            mismatch = true;
+            string foundDesc = fileVerText + (hasSdkExport ? (" (SDK " + coreSdkVer + ")") : "") + (coreX64 ? "" : " [non-x64]");
+            if (!layersPresent)
+                foundDesc += ", missing d3d12SDKLayers.dll";
+            else if (!layersX64)
+                foundDesc += ", non-x64 d3d12SDKLayers.dll";
+
+            checkLabel = "D3D12 Agility SDK mismatch: found " + foundDesc + ", expected " + ExpectedAgilityPackageVersion + " (SDK " + expectedSdk + ")";
+            return;
+        }
+
+        ok = true;
+        checkLabel = "D3D12 Agility SDK " + ExpectedAgilityPackageVersion + " (v" + fileVerText + ", SDK " + coreSdkVer + ", x64)";
     }
 
     // ==================== DYNAMIC INTERNAL RENDER RESOLUTION ====================
@@ -1150,9 +1722,9 @@ public class SanLauncherWindow : Window
 
         StackPanel gpuInfo = new StackPanel();
         gpuInfo.Children.Add(MakeSectionLabel("DETECTED GPU"));
-        TextBlock gpuText = new TextBlock { Text = detectedGpuName, FontSize = 15, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 2, 0, 0) };
-        gpuText.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
-        gpuInfo.Children.Add(gpuText);
+        lblPlayGpuName = new TextBlock { Text = detectedGpuName, FontSize = 15, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 2, 0, 0) };
+        lblPlayGpuName.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
+        gpuInfo.Children.Add(lblPlayGpuName);
         lblPlayReBar = new TextBlock { Text = detectedReBarStatus, FontSize = 11.5, Margin = new Thickness(0, 2, 0, 0), TextWrapping = TextWrapping.Wrap };
         lblPlayReBar.SetResourceReference(TextBlock.ForegroundProperty, detectedReBarState == "on" ? "OkGreen" : (detectedReBarState == "off" ? "WarnAmber" : "FgMuted"));
         gpuInfo.Children.Add(lblPlayReBar);
@@ -1432,9 +2004,29 @@ public class SanLauncherWindow : Window
 
         // Warmup & Cache Maintenance Card
         StackPanel warmStack = new StackPanel();
-        warmStack.Children.Add(MakeSectionLabel("SHADER & PIPELINE WARMUP / MAINTENANCE"));
+        warmStack.Children.Add(MakeSectionLabel("GRAPHICS ADAPTER, WARMUP & MAINTENANCE"));
 
-        Grid thGrid = new Grid { Margin = new Thickness(0, 8, 0, 10) };
+        Grid gpuGrid = new Grid { Margin = new Thickness(0, 8, 0, 4) };
+        gpuGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        gpuGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(290) });
+        TextBlock gpuLab = new TextBlock { Text = "Graphics Adapter (D3D12 / LARP_ADAPTER)", FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center };
+        gpuLab.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
+        gpuGrid.Children.Add(gpuLab);
+        cmbSetupAdapter = MakeCombo(BuildAdapterChoices());
+        SelectComboValue(cmbSetupAdapter, selectedAdapter);
+        cmbSetupAdapter.SelectionChanged += delegate
+        {
+            if (suppressSync || cmbSetupAdapter.SelectedItem == null) return;
+            selectedAdapter = GetComboRawValue(cmbSetupAdapter);
+            ApplySelectedGpuMetadata();
+            SaveLauncherConfig();
+            RefreshAll();
+        };
+        Grid.SetColumn(cmbSetupAdapter, 1);
+        gpuGrid.Children.Add(cmbSetupAdapter);
+        warmStack.Children.Add(gpuGrid);
+
+        Grid thGrid = new Grid { Margin = new Thickness(0, 6, 0, 10) };
         thGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         thGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(195) });
         TextBlock thLab = new TextBlock { Text = "Shader Compile Threads (LARP_PRELOAD_THREADS)", FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center };
@@ -1963,7 +2555,11 @@ public class SanLauncherWindow : Window
         {
             bool exeOk = !string.IsNullOrEmpty(gameExe) && File.Exists(gameExe);
             bool larpOk = File.Exists(System.IO.Path.Combine(baseDir, "bin", "larp.exe"));
-            bool d3dOk = File.Exists(System.IO.Path.Combine(baseDir, "bin", "D3D12", "D3D12Core.dll"));
+            bool d3dOk;
+            bool d3dMismatch;
+            string d3dCheckLabel;
+            string d3dVerTag;
+            InspectAgilitySdk(out d3dOk, out d3dMismatch, out d3dCheckLabel, out d3dVerTag);
             bool shadersOk = HasFiles(System.IO.Path.Combine(baseDir, "bin", "shader-replace"), "*.dxil");
             bool fsrLoaderOk = File.Exists(System.IO.Path.Combine(baseDir, "bin", "fsr", "amd_fidelityfx_loader_dx12.dll"));
             bool fsrUpscalerOk = File.Exists(System.IO.Path.Combine(baseDir, "bin", "fsr", "amd_fidelityfx_upscaler_dx12.dll"));
@@ -2048,6 +2644,19 @@ public class SanLauncherWindow : Window
                     + (evenPacing ? "  \u2022  Even Pacing" : "");
             }
 
+            if (lblPlayGpuName != null)
+            {
+                string vramPart = detectedVramMb > 0
+                    ? (" (" + (detectedVramMb >= 1024
+                        ? (Math.Round(detectedVramMb / 1024.0, 1).ToString("0.#", CultureInfo.InvariantCulture) + " GB VRAM)")
+                        : (detectedVramMb.ToString(CultureInfo.InvariantCulture) + " MB VRAM)")))
+                    : "";
+                lblPlayGpuName.Text = detectedGpuName + vramPart;
+            }
+
+            if (cmbSetupAdapter != null)
+                PopulateComboChoices(cmbSetupAdapter, BuildAdapterChoices(), selectedAdapter);
+
             if (lblPlayReBar != null)
             {
                 lblPlayReBar.Text = detectedReBarStatus;
@@ -2084,7 +2693,7 @@ public class SanLauncherWindow : Window
                 pnlChecks.Children.Clear();
                 AddCheckRow("Title executable (game_scarlett_master.exe)", exeOk, true);
                 AddCheckRow("Runtime executable (bin\\larp.exe)", larpOk, true);
-                AddCheckRow("D3D12 Agility SDK 1.620.2 (bin\\D3D12\\D3D12Core.dll)", d3dOk, true);
+                AddCheckRow(d3dCheckLabel, d3dOk, true, d3dMismatch ? "[MISMATCH]" : null);
                 AddCheckRow("Optimized HLSL Shaders (bin\\shader-replace\\*.dxil)", shadersOk, true);
                 AddCheckRow("AMD FidelityFX Upscaler (" + fsrLabel + ")", fsrOk, false);
                 AddCheckRow("AMD FSR Frame Generation (bin\\fsr\\amd_fidelityfx_framegeneration_dx12.dll)", fsrFgOk, false);
@@ -2097,6 +2706,12 @@ public class SanLauncherWindow : Window
 
             if (btnDownloadDlls != null)
                 btnDownloadDlls.IsEnabled = !dllDownloadRunning;
+
+            if (d3dMismatch && !d3dAutoRepairAttempted && !dllDownloadRunning)
+            {
+                d3dAutoRepairAttempted = true;
+                Dispatcher.BeginInvoke(new Action(delegate { StartMissingDllDownload(); }));
+            }
 
             if (chkAutoUpdates != null)
                 chkAutoUpdates.IsChecked = autoCheckUpdates;
@@ -2192,8 +2807,13 @@ public class SanLauncherWindow : Window
         string fsrDir = System.IO.Path.Combine(binDir, "fsr");
         string licDir = System.IO.Path.Combine(baseDir, "licenses");
 
-        bool needD3D = !File.Exists(System.IO.Path.Combine(d3dDir, "D3D12Core.dll")) ||
-                       !File.Exists(System.IO.Path.Combine(d3dDir, "d3d12SDKLayers.dll"));
+        bool d3dOk;
+        bool d3dMismatch;
+        string d3dCheckLabel;
+        string d3dVerTag;
+        InspectAgilitySdk(out d3dOk, out d3dMismatch, out d3dCheckLabel, out d3dVerTag);
+
+        bool needD3D = !d3dOk;
         bool needSdl = !File.Exists(System.IO.Path.Combine(binDir, "SDL3.dll"));
         bool needFsr = !File.Exists(System.IO.Path.Combine(fsrDir, "amd_fidelityfx_loader_dx12.dll")) ||
                        !File.Exists(System.IO.Path.Combine(fsrDir, "amd_fidelityfx_upscaler_dx12.dll")) ||
@@ -2201,7 +2821,7 @@ public class SanLauncherWindow : Window
 
         if (!needD3D && !needSdl && !needFsr)
         {
-            SetStatusText(lblDllDownloadStatus, "All runtime DLLs (Agility SDK, SDL3, FidelityFX FSR) are already present.", "OkGreen");
+            SetStatusText(lblDllDownloadStatus, "All runtime DLLs (Agility SDK 1.620.2, SDL3, FidelityFX FSR) are verified and up to date.", "OkGreen");
             if (pbDllDownload != null) pbDllDownload.Visibility = Visibility.Collapsed;
             return;
         }
@@ -2250,7 +2870,12 @@ public class SanLauncherWindow : Window
                         File.Copy(d3dLic, System.IO.Path.Combine(d3dDir, "microsoft-d3d12-license.txt"), true);
                         File.Copy(d3dLic, System.IO.Path.Combine(licDir, "microsoft-d3d12-license.txt"), true);
                     }
-                    installed.Add("D3D12 Agility SDK");
+                    bool verifiedOk, verifiedMismatch;
+                    string verifiedLabel, verifiedTag;
+                    InspectAgilitySdk(out verifiedOk, out verifiedMismatch, out verifiedLabel, out verifiedTag);
+                    if (!verifiedOk)
+                        throw new Exception("Agility SDK verification failed after extraction: " + verifiedLabel);
+                    installed.Add("D3D12 Agility SDK 1.620.2");
                     doneTasks++;
                 }
 
@@ -2423,6 +3048,16 @@ public class SanLauncherWindow : Window
     {
         if (!File.Exists(src))
             throw new FileNotFoundException("Expected file missing inside package: " + System.IO.Path.GetFileName(src));
+        try
+        {
+            if (File.Exists(dst))
+            {
+                FileAttributes attr = File.GetAttributes(dst);
+                if ((attr & FileAttributes.ReadOnly) != 0)
+                    File.SetAttributes(dst, attr & ~FileAttributes.ReadOnly);
+            }
+        }
+        catch { }
         File.Copy(src, dst, true);
     }
 
@@ -2890,7 +3525,6 @@ public class SanLauncherWindow : Window
 
         string binDir = System.IO.Path.Combine(baseDir, "bin");
         string larpExe = System.IO.Path.Combine(binDir, "larp.exe");
-        string d3dCore = System.IO.Path.Combine(binDir, "D3D12", "D3D12Core.dll");
         string shaderDir = System.IO.Path.Combine(binDir, "shader-replace");
         string fsrDir = System.IO.Path.Combine(binDir, "fsr");
         string cacheDir = System.IO.Path.Combine(baseDir, "cache");
@@ -2907,13 +3541,28 @@ public class SanLauncherWindow : Window
             SwitchTab("Setup");
             return;
         }
-        if (!File.Exists(larpExe) || !File.Exists(d3dCore))
+        if (!File.Exists(larpExe))
         {
-            MessageBox.Show("Required runtime files in bin\\ are missing. Check Setup tab.", "Runtime Missing", MessageBoxButton.OK, MessageBoxImage.Error);
+            MessageBox.Show("Required bin\\larp.exe is missing. Check Setup tab.", "Runtime Missing", MessageBoxButton.OK, MessageBoxImage.Error);
             SwitchTab("Setup");
             return;
         }
+        bool d3dOk, d3dMismatch;
+        string d3dLabel, d3dTag;
+        InspectAgilitySdk(out d3dOk, out d3dMismatch, out d3dLabel, out d3dTag);
+        if (!d3dOk)
+        {
+            MessageBoxResult r = MessageBox.Show(
+                d3dLabel + "\n\nDownload and install Microsoft DirectX 12 Agility SDK " + ExpectedAgilityPackageVersion + " into bin\\D3D12\\ now?",
+                d3dMismatch ? "Agility SDK Version Mismatch" : "Agility SDK Missing",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning);
+            SwitchTab("Setup");
+            if (r == MessageBoxResult.Yes) StartMissingDllDownload();
+            return;
+        }
 
+        EnsureWindowsHighPerformanceGpuPreference(larpExe);
         EnsureCacheBuildStamp(true);
 
         try
@@ -2956,6 +3605,10 @@ public class SanLauncherWindow : Window
         psi.EnvironmentVariables["LARP_EVEN_PACING"] = evenPacing ? "1" : "0";
         psi.EnvironmentVariables["LARP_DISPLAY_MODE"] = "windowed";
         psi.EnvironmentVariables["LARP_HW_RT"] = hwRt ? "1" : "0";
+        if (string.IsNullOrEmpty(selectedAdapter) || string.Equals(selectedAdapter, "Auto", StringComparison.OrdinalIgnoreCase))
+            psi.EnvironmentVariables.Remove("LARP_ADAPTER");
+        else
+            psi.EnvironmentVariables["LARP_ADAPTER"] = selectedAdapter;
         if (Directory.Exists(fsrDir)) psi.EnvironmentVariables["LARP_FSR_PATH"] = fsrDir;
         if (Directory.Exists(shaderDir)) psi.EnvironmentVariables["LARP_SHADER_REPLACE"] = shaderDir;
         if (File.Exists(System.IO.Path.Combine(binDir, "SDL3.dll"))) psi.EnvironmentVariables["LARP_SDL_PATH"] = binDir;
@@ -3308,7 +3961,6 @@ public class SanLauncherWindow : Window
     {
         string binDir = System.IO.Path.Combine(baseDir, "bin");
         string larpExe = System.IO.Path.Combine(binDir, "larp.exe");
-        string d3dCore = System.IO.Path.Combine(binDir, "D3D12", "D3D12Core.dll");
         string shaderDir = System.IO.Path.Combine(binDir, "shader-replace");
         string fsrDir = System.IO.Path.Combine(binDir, "fsr");
         string cacheDir = System.IO.Path.Combine(baseDir, "cache");
@@ -3332,13 +3984,28 @@ public class SanLauncherWindow : Window
             SwitchTab("Setup");
             return;
         }
-        if (!File.Exists(larpExe) || !File.Exists(d3dCore))
+        if (!File.Exists(larpExe))
         {
-            MessageBox.Show("Required runtime files in bin\\ are missing. Check the Setup tab.", "Incomplete Install", MessageBoxButton.OK, MessageBoxImage.Error);
+            MessageBox.Show("Required bin\\larp.exe is missing. Check the Setup tab.", "Incomplete Install", MessageBoxButton.OK, MessageBoxImage.Error);
             SwitchTab("Setup");
             return;
         }
+        bool d3dOk, d3dMismatch;
+        string d3dLabel, d3dTag;
+        InspectAgilitySdk(out d3dOk, out d3dMismatch, out d3dLabel, out d3dTag);
+        if (!d3dOk)
+        {
+            MessageBoxResult r = MessageBox.Show(
+                d3dLabel + "\n\nLaunching without the exact matching x64 Agility SDK (" + ExpectedAgilityPackageVersion + ") causes 0x887e0003 crashes.\n\nDownload and install it into bin\\D3D12\\ now?",
+                d3dMismatch ? "Agility SDK Version Mismatch" : "Agility SDK Missing",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning);
+            SwitchTab("Setup");
+            if (r == MessageBoxResult.Yes) StartMissingDllDownload();
+            return;
+        }
 
+        EnsureWindowsHighPerformanceGpuPreference(larpExe);
         EnsureCacheBuildStamp(true);
         if (!CheckHardwareGuardrail())
             return;
@@ -3374,6 +4041,10 @@ public class SanLauncherWindow : Window
             psi.EnvironmentVariables.Remove("LARP_UPSCALER_SCALE");
 
         psi.EnvironmentVariables["LARP_HW_RT"] = hwRt ? "1" : "0";
+        if (string.IsNullOrEmpty(selectedAdapter) || string.Equals(selectedAdapter, "Auto", StringComparison.OrdinalIgnoreCase))
+            psi.EnvironmentVariables.Remove("LARP_ADAPTER");
+        else
+            psi.EnvironmentVariables["LARP_ADAPTER"] = selectedAdapter;
         psi.EnvironmentVariables["LARP_DISPLAY_MODE"] = displayMode;
         psi.EnvironmentVariables["LARP_PROMPTS"] = promptStyle;
         psi.EnvironmentVariables["LARP_CONTROLS"] = controlsMode;
@@ -3456,6 +4127,9 @@ public class SanLauncherWindow : Window
     {
         string larpExe = System.IO.Path.Combine(baseDir, "bin", "larp.exe");
         string ver = GetCurrentAppVersion();
+        bool d3dOk, d3dMismatch;
+        string d3dLabel, d3dTag;
+        InspectAgilitySdk(out d3dOk, out d3dMismatch, out d3dLabel, out d3dTag);
         try
         {
             if (File.Exists(larpExe))
@@ -3471,11 +4145,11 @@ public class SanLauncherWindow : Window
                         sb.Append(h[i].ToString("x2", CultureInfo.InvariantCulture));
                     hashHex = sb.ToString();
                 }
-                return "ver=" + ver + ";len=" + fi.Length.ToString(CultureInfo.InvariantCulture) + ";sha=" + hashHex;
+                return "ver=" + ver + ";len=" + fi.Length.ToString(CultureInfo.InvariantCulture) + ";sha=" + hashHex + ";d3d=" + d3dTag;
             }
         }
         catch { }
-        return "ver=" + ver;
+        return "ver=" + ver + ";d3d=" + d3dTag;
     }
 
     private void ClearShaderAndPipelineCachesOnly()
@@ -3781,10 +4455,12 @@ public class SanLauncherWindow : Window
                     candidates.Add(System.IO.Path.Combine(appDir, "7952987A"));
                 }
             }
-            string gamesRoot = @"C:\Games";
-            if (Directory.Exists(gamesRoot))
+            string[] extraRoots = new string[] { @"C:\Games", @"D:\Games", @"E:\Games", System.IO.Path.GetDirectoryName(NormalizeDirPath(baseDir)) };
+            for (int r = 0; r < extraRoots.Length; r++)
             {
-                foreach (string gDir in Directory.GetDirectories(gamesRoot))
+                string root = extraRoots[r];
+                if (string.IsNullOrEmpty(root) || !Directory.Exists(root)) continue;
+                foreach (string gDir in Directory.GetDirectories(root))
                 {
                     candidates.Add(System.IO.Path.Combine(gDir, "data", "7952987A"));
                     candidates.Add(System.IO.Path.Combine(gDir, "7952987A"));
@@ -4000,6 +4676,19 @@ public class SanLauncherWindow : Window
                 }
                 catch { }
             }
+            foreach (string d in Directory.GetDirectories(dir, "*", SearchOption.AllDirectories))
+            {
+                try
+                {
+                    FileAttributes attr = File.GetAttributes(d);
+                    if ((attr & FileAttributes.ReadOnly) != 0)
+                        File.SetAttributes(d, attr & ~FileAttributes.ReadOnly);
+                }
+                catch { }
+            }
+            FileAttributes rootAttr = File.GetAttributes(dir);
+            if ((rootAttr & FileAttributes.ReadOnly) != 0)
+                File.SetAttributes(dir, rootAttr & ~FileAttributes.ReadOnly);
         }
         catch { }
     }
@@ -4082,19 +4771,39 @@ public class SanLauncherWindow : Window
         }
         logExcerpt = excerpt.Length > 0 ? excerpt.ToString() : "No crashes.log, stalls.log, or play.log entries found in data\\7952987A\\ yet.";
 
-        string combined = (crashTail + "\n" + stallTail + "\n" + playTail + "\n" + exitCode.ToString("X8", CultureInfo.InvariantCulture)).ToLowerInvariant();
+        string combined = (crashTail + "\n" + stallTail + "\n" + playTail + "\n" +
+            exitCode.ToString(CultureInfo.InvariantCulture) + "\n" +
+            unchecked((uint)exitCode).ToString("X8", CultureInfo.InvariantCulture)).ToLowerInvariant();
         fixLabel = null;
         fixAction = null;
 
-        if (combined.Contains("1455") || combined.Contains("error_commitment_limit") || combined.Contains("commit limit") || combined.Contains("refused to commit pages"))
+        if (combined.Contains("887e0003") || combined.Contains("-2005008381") || combined.Contains("d3d12_error_invalid_redist") ||
+            combined.Contains("d3d12serializeversionedrootsignature"))
+        {
+            summary = "D3D12 Agility SDK Missing or Version Mismatch (0x887e0003 / D3D12_ERROR_INVALID_REDIST).\n" +
+                      "larp.exe requires x64 Microsoft.Direct3D.D3D12 Agility SDK " + ExpectedAgilityPackageVersion +
+                      " (D3D12SDKVersion " + GetExpectedAgilitySdkVersion() + ") in bin\\D3D12\\D3D12Core.dll. " +
+                      "Click below to download and install the exact matching Agility SDK.";
+            fixLabel = "Download / Repair Agility SDK " + ExpectedAgilityPackageVersion;
+            fixAction = delegate
+            {
+                SwitchTab("Setup");
+                StartMissingDllDownload();
+            };
+        }
+        else if (combined.Contains("1455") || combined.Contains("error_commitment_limit") || combined.Contains("commit limit") ||
+                 combined.Contains("refused to commit pages") || combined.Contains("pagefile") || combined.Contains("paging file"))
         {
             summary = "Windows Virtual Memory / Pagefile Too Small (Error 1455).\nWindows ran out of commit space while committing game memory. Increase your Windows Paging File size (recommended: 24–32 GB) or close heavy background apps.";
             fixLabel = "Open Windows Performance / Virtual Memory";
             fixAction = delegate { SafeOpenPath("SystemPropertiesPerformance.exe", ""); };
         }
-        else if (combined.Contains("887a0005") || combined.Contains("device_removed") || combined.Contains("device_hung") || combined.Contains("host gpu failure") || combined.Contains("8007000e") || combined.Contains("no memory to fetch") || combined.Contains("out of video memory"))
+        else if (combined.Contains("887a0005") || combined.Contains("887a0006") || combined.Contains("887a0007") ||
+                 combined.Contains("-2005270523") || combined.Contains("-2005270522") ||
+                 combined.Contains("device_removed") || combined.Contains("device_hung") || combined.Contains("device_reset") ||
+                 combined.Contains("host gpu failure") || combined.Contains("8007000e") || combined.Contains("no memory to fetch") || combined.Contains("out of video memory"))
         {
-            summary = "GPU Device Lost or Out of Video Memory (0x887A0005 / 0x8007000E).\nThis commonly occurs right after loading a save on 8–12 GB VRAM GPUs when Series X + Hardware RT exceed GPU memory headroom.";
+            summary = "GPU Device Removed / Hung or Out of Video Memory (0x887A0005 / 0x887A0006).\nThe GPU driver reset or ran out of VRAM (common right after loading a save on 8–12 GB VRAM GPUs with Series X + Hardware RT).";
             fixLabel = "Apply Safe Low-VRAM Profile";
             fixAction = delegate
             {
@@ -4102,7 +4811,18 @@ public class SanLauncherWindow : Window
                 MessageBox.Show("Switched to Series S, Hardware RT Off, 2500 MB stream budget (and Dynamic VRAM on <=10 GB cards).", "Safe Profile Applied", MessageBoxButton.OK, MessageBoxImage.Information);
             };
         }
-        else if (combined.Contains("amdxc64") || combined.Contains("c0000005") || combined.Contains("access_violation") || combined.Contains("blob refused") || combined.Contains("damaged blob"))
+        else if (combined.Contains("-1073740791") || combined.Contains("c0000409") || combined.Contains("stack_buffer_overrun") || combined.Contains("fastfail"))
+        {
+            summary = "Fatal Stack / Fast-Fail Termination (-1073740791 / 0xC0000409).\nA critical fast-fail exception occurred inside the runtime, GPU driver, or an injected overlay (Discord / MSI Afterburner / RivaTuner / ReShade). Disable third-party overlays and clear compiled shader/pipeline caches.";
+            fixLabel = "Clear Shader & Pipeline Cache";
+            fixAction = delegate
+            {
+                ClearShaderAndPipelineCachesOnly();
+                File.WriteAllText(System.IO.Path.Combine(baseDir, "cache", "build_version.txt"), ComputeLarpCacheStamp(), new UTF8Encoding(false));
+                MessageBox.Show("Cleared compiled shader and pipeline caches safely. Also disable third-party overlays before relaunching.", "Cache Cleared", MessageBoxButton.OK, MessageBoxImage.Information);
+            };
+        }
+        else if (combined.Contains("amdxc64") || combined.Contains("c0000005") || combined.Contains("-1073741819") || combined.Contains("access_violation") || combined.Contains("blob refused") || combined.Contains("damaged blob"))
         {
             summary = "Access Violation / Stale Shader or Pipeline Cache (0xC0000005).\nIncompatible DXIL shaders or driver PSO blobs after a runtime or GPU driver update can crash amdxc64.dll during world entry. Clearing compiled shaders & PSO blobs preserves your saves and DirectStorage cache.";
             fixLabel = "Clear Shader & Pipeline Cache";
@@ -4684,6 +5404,7 @@ public class SanLauncherWindow : Window
                 "dark_mode=" + (darkMode ? "1" : "0"),
                 "game_dir=" + gameDir,
                 "game_exe=" + gameExe,
+                "adapter=" + selectedAdapter,
                 "console=" + consoleMode,
                 "fps=" + fpsCap,
                 "display=" + displayMode,
@@ -4726,6 +5447,7 @@ public class SanLauncherWindow : Window
                 if (k == "dark_mode") darkMode = (v == "1");
                 else if (k == "game_dir") gameDir = v;
                 else if (k == "game_exe") gameExe = v;
+                else if (k == "adapter" && !string.IsNullOrEmpty(v)) selectedAdapter = v;
                 else if (k == "console" && (v == "series-x" || v == "series-s")) consoleMode = v;
                 else if (k == "fps")
                 {
@@ -5052,10 +5774,15 @@ public class SanLauncherWindow : Window
 
     private void AddCheckRow(string label, bool ok, bool required)
     {
+        AddCheckRow(label, ok, required, null);
+    }
+
+    private void AddCheckRow(string label, bool ok, bool required, string customFailTag)
+    {
         StackPanel row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 4, 0, 4) };
         TextBlock tag = new TextBlock
         {
-            Text = ok ? "[OK]" : (required ? "[MISSING]" : "[OPTIONAL]"),
+            Text = ok ? "[OK]" : (!string.IsNullOrEmpty(customFailTag) ? customFailTag : (required ? "[MISSING]" : "[OPTIONAL]")),
             Width = 88,
             FontSize = 11.5,
             FontWeight = FontWeights.Bold

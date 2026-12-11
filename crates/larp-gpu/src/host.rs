@@ -2316,71 +2316,186 @@ fn the_card_line_names_the_card_its_driver_and_its_memory() {
     );
 }
 
+fn parse_adapter_ven_dev(spec: &str) -> Option<(u32, u32)> {
+    let (v, d) = spec.split_once(':')?;
+    let parse_hex = |s: &str| {
+        let s = s.trim();
+        let s = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+        u32::from_str_radix(s, 16).ok()
+    };
+    Some((parse_hex(v)?, parse_hex(d)?))
+}
+
+fn adapter_matches_override(spec: &str, hw_index: u32, vendor_id: u32, device_id: u32, name: &str) -> bool {
+    let spec = spec.trim();
+    if spec.is_empty() || spec.eq_ignore_ascii_case("auto") {
+        return false;
+    }
+    if let Some((ven, dev)) = parse_adapter_ven_dev(spec) {
+        return vendor_id == ven && device_id == dev;
+    }
+    if let Ok(idx) = spec.parse::<u32>() {
+        return hw_index == idx;
+    }
+    name.to_ascii_lowercase().contains(&spec.to_ascii_lowercase())
+}
+
+#[cfg(test)]
+#[test]
+fn adapter_override_matching_works() {
+    assert!(adapter_matches_override("1002:7550", 0, 0x1002, 0x7550, "AMD Radeon RX 9070 XT"));
+    assert!(adapter_matches_override("0x1002:0x7550", 1, 0x1002, 0x7550, "AMD Radeon RX 9070 XT"));
+    assert!(!adapter_matches_override("1002:7550", 0, 0x1002, 0x164e, "AMD Radeon(TM) Graphics"));
+    assert!(adapter_matches_override("1", 1, 0x10de, 0x2684, "RTX 4090"));
+    assert!(adapter_matches_override("rx 9070", 0, 0x1002, 0x7550, "AMD Radeon RX 9070 XT"));
+    assert!(!adapter_matches_override("auto", 0, 0x1002, 0x7550, "AMD Radeon RX 9070 XT"));
+}
+
 /// Selects the first high-performance hardware D3D12 adapter that supports
 /// enhanced barriers (`#852`), so hybrid-GPU laptops do not stall on an iGPU
-/// that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`. Falls back to the
-/// default adapter if `IDXGIFactory6` enumeration yields none.
+/// that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`. Supports an optional
+/// `LARP_ADAPTER` override (`ven:dev` hex, hardware index, or name substring)
+/// and falls back to `IDXGIFactory1::EnumAdapters1` or the default adapter if
+/// `IDXGIFactory6` enumeration yields none.
 unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     let mut last_err: Option<windows::core::Error> = None;
+    let mut candidates: Vec<(IDXGIAdapter1, String, u32, u32, usize)> = Vec::new();
+
     if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
         let mut idx = 0u32;
         while let Ok(adapter) = unsafe {
             factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
         } {
             idx += 1;
-            let desc = unsafe { adapter.GetDesc1() }.ok();
-            if let Some(ref d) = desc
-                && (d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0
-            {
+            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+                continue;
+            };
+            if (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0 {
                 continue;
             }
-            let name = desc
-                .as_ref()
-                .map(|d| {
-                    let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
-                    String::from_utf16_lossy(&d.Description[..end])
-                })
-                .unwrap_or_else(|| format!("adapter #{idx}"));
-            let vendor = desc.as_ref().map_or(0, |d| d.VendorId);
-            let vram_mb = desc.as_ref().map_or(0, |d| d.DedicatedVideoMemory >> 20);
-            let mut candidate: Option<ID3D12Device> = None;
-            let created = unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate) }
-                .and_then(|()| candidate.ok_or_else(windows::core::Error::empty));
-            match created {
-                Ok(dev) => match enhanced_barriers(&dev) {
-                    Ok(()) => {
+            let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+            let name = String::from_utf16_lossy(&desc.Description[..end]).trim().to_owned();
+            candidates.push((
+                adapter,
+                name,
+                desc.VendorId,
+                desc.DeviceId,
+                desc.DedicatedVideoMemory >> 20,
+            ));
+        }
+    }
+
+    if candidates.is_empty()
+        && let Ok(factory1) = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }
+    {
+        let mut idx = 0u32;
+        while let Ok(adapter) = unsafe { factory1.EnumAdapters1(idx) } {
+            idx += 1;
+            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+                continue;
+            };
+            if (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0 {
+                continue;
+            }
+            let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+            let name = String::from_utf16_lossy(&desc.Description[..end]).trim().to_owned();
+            candidates.push((
+                adapter,
+                name,
+                desc.VendorId,
+                desc.DeviceId,
+                desc.DedicatedVideoMemory >> 20,
+            ));
+        }
+    }
+
+    let override_spec = std::env::var("LARP_ADAPTER")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+
+    let mut try_order: Vec<usize> = Vec::with_capacity(candidates.len());
+    if let Some(ref spec) = override_spec {
+        let mut matched_any = false;
+        for (i, (_, name, vendor, device_id, _)) in candidates.iter().enumerate() {
+            if adapter_matches_override(spec, i as u32, *vendor, *device_id, name) {
+                try_order.push(i);
+                matched_any = true;
+            }
+        }
+        if !matched_any {
+            tracing::warn!(
+                larp_adapter = %spec,
+                "host device: LARP_ADAPTER did not match any hardware DXGI adapter; falling back to high-performance order"
+            );
+        }
+    }
+    for i in 0..candidates.len() {
+        if !try_order.contains(&i) {
+            try_order.push(i);
+        }
+    }
+
+    for (pos, idx) in try_order.iter().enumerate() {
+        let (adapter, name, vendor, device_id, vram_mb) = &candidates[*idx];
+        let mut candidate: Option<ID3D12Device> = None;
+        let created = unsafe { D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate) }
+            .and_then(|()| candidate.ok_or_else(windows::core::Error::empty));
+        match created {
+            Ok(dev) => match enhanced_barriers(&dev) {
+                Ok(()) => {
+                    let is_override = override_spec.as_ref().is_some_and(|spec| {
+                        adapter_matches_override(spec, *idx as u32, *vendor, *device_id, name)
+                    });
+                    if is_override {
                         tracing::info!(
                             adapter = %name,
                             vendor = format_args!("{vendor:#06x}"),
+                            device = format_args!("{device_id:#06x}"),
+                            vram_mb,
+                            "host device: selected adapter via LARP_ADAPTER override"
+                        );
+                    } else {
+                        if override_spec.is_some() && pos > 0 {
+                            tracing::warn!(
+                                adapter = %name,
+                                "host device: LARP_ADAPTER override failed; fell back to high-performance adapter"
+                            );
+                        }
+                        tracing::info!(
+                            adapter = %name,
+                            vendor = format_args!("{vendor:#06x}"),
+                            device = format_args!("{device_id:#06x}"),
                             vram_mb,
                             "host device: selected high-performance adapter"
                         );
-                        return Ok(dev);
                     }
-                    Err(e) => {
-                        tracing::info!(
-                            adapter = %name,
-                            vendor = format_args!("{vendor:#06x}"),
-                            vram_mb,
-                            error = %e,
-                            "host device: skipping adapter without enhanced barriers"
-                        );
-                        last_err = Some(e);
-                    }
-                },
+                    return Ok(dev);
+                }
                 Err(e) => {
                     tracing::info!(
                         adapter = %name,
                         vendor = format_args!("{vendor:#06x}"),
                         vram_mb,
                         error = %e,
-                        "host device: skipping adapter (D3D12CreateDevice failed)"
+                        "host device: skipping adapter without enhanced barriers"
                     );
                     last_err = Some(e);
                 }
+            },
+            Err(e) => {
+                tracing::info!(
+                    adapter = %name,
+                    vendor = format_args!("{vendor:#06x}"),
+                    vram_mb,
+                    error = %e,
+                    "host device: skipping adapter (D3D12CreateDevice failed)"
+                );
+                last_err = Some(e);
             }
         }
     }
+
     let mut device: Option<ID3D12Device> = None;
     unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.map_err(|e| last_err.clone().unwrap_or(e))?;
     let device = device.ok_or_else(|| last_err.clone().unwrap_or_else(windows::core::Error::empty))?;

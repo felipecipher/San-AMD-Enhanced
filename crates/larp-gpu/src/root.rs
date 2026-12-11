@@ -133,7 +133,24 @@ pub extern "system" fn serialize_versioned(
         ..desc
     };
     // SAFETY: the export has this signature; it takes what the title passed.
-    unsafe { std::mem::transmute::<usize, SerializeVersioned>(address)(&desc, blob, error) }
+    let hr = unsafe { std::mem::transmute::<usize, SerializeVersioned>(address)(&desc, blob, error) };
+    if hr < 0 {
+        const D3D12_ERROR_INVALID_REDIST: HRESULT = 0x887E_0003_u32 as i32;
+        if hr == D3D12_ERROR_INVALID_REDIST {
+            tracing::error!(
+                hr = format_args!("{:#010x}", hr as u32),
+                "D3D12SerializeVersionedRootSignature failed with D3D12_ERROR_INVALID_REDIST (0x887E0003): \
+                 D3D12Core.dll in .\\D3D12\\ beside larp.exe is missing, wrong architecture, or does not match \
+                 D3D12SDKVersion=620 (Microsoft.Direct3D.D3D12 1.620.2)"
+            );
+        } else {
+            tracing::warn!(
+                hr = format_args!("{:#010x}", hr as u32),
+                "D3D12SerializeVersionedRootSignature failed"
+            );
+        }
+    }
+    hr
 }
 
 type Deserialize =

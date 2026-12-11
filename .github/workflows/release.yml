@@ -235,6 +235,7 @@ jobs:
             "stage\bin\larp.exe",
             "stage\bin\SDL3.dll",
             "stage\bin\D3D12\D3D12Core.dll",
+            "stage\bin\D3D12\d3d12SDKLayers.dll",
             "stage\bin\fsr\amd_fidelityfx_loader_dx12.dll",
             "stage\bin\fsr\amd_fidelityfx_upscaler_dx12.dll",
             "stage\bin\fsr\amd_fidelityfx_framegeneration_dx12.dll"
@@ -242,9 +243,13 @@ jobs:
           foreach ($req in $required) {
             if (-not (Test-Path $req)) { throw "Staged file missing: $req" }
           }
+          $coreVer = [System.Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path "stage\bin\D3D12\D3D12Core.dll").Path)
+          if ($coreVer.FileMajorPart -ne 1 -or $coreVer.FileMinorPart -ne 620 -or $coreVer.FileBuildPart -lt 2) {
+            throw "Unexpected D3D12Core.dll FileVersion: $($coreVer.FileVersion) (expected 1.620.2.x)"
+          }
           $dxilCount = (Get-ChildItem "stage\bin\shader-replace" -Filter "*.dxil").Count
           if ($dxilCount -eq 0) { throw "No compiled .dxil shader replacements staged" }
-          Write-Host "Staged runtime verified ($dxilCount replacement .dxil shaders)."
+          Write-Host "Staged runtime verified (D3D12Core $($coreVer.FileVersion), $dxilCount replacement .dxil shaders)."
 
       - name: Build Portable ZIP
         shell: pwsh
