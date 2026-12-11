@@ -4009,6 +4009,8 @@ public class SanLauncherWindow : Window
         psi.RedirectStandardError = true;
 
         psi.EnvironmentVariables["LARP_PIPELINE_HOLD"] = "all";
+        if (!psi.EnvironmentVariables.ContainsKey("LARP_KEPT_MIPS_MB") || string.IsNullOrEmpty(psi.EnvironmentVariables["LARP_KEPT_MIPS_MB"]))
+            psi.EnvironmentVariables["LARP_KEPT_MIPS_MB"] = "512";
         if (preloadThreads != "Auto")
             psi.EnvironmentVariables["LARP_PRELOAD_THREADS"] = preloadThreads;
         psi.EnvironmentVariables["LARP_COMPILE_ASYNC"] = asyncCompile ? "1" : "0";
