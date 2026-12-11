@@ -217,8 +217,23 @@ fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
 }
 
+/// `LARP_HW_RT=0`: disables host hardware ray tracing; unset or `1` keeps
+/// automatic tier 1.1 detection.
+fn hw_rt_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_HW_RT")
+            .is_ok_and(|v| matches!(v.trim(), "0" | "false" | "off"))
+    })
+}
+
 fn make_ready() -> Option<Ready> {
     let _zone = larp_tracy::zone!("ray tracing: set-up");
+    if !hw_rt_enabled() {
+        TIER.store(0, Ordering::Relaxed);
+        tracing::info!("host ray tracing: disabled by LARP_HW_RT=0");
+        return None;
+    }
     let host = host()?;
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
     // SAFETY: a plain query into a struct of its size.

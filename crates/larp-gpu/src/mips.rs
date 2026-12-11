@@ -508,19 +508,22 @@ struct Mips {
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    let (res, evicted) = {
+    let (res, evicted, evicted_bytes) = {
         let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
         let m = g.get_or_insert_with(Mips::default);
         let res = f(m);
-        let evicted = if m.store.evicted.is_empty() {
-            Vec::new()
+        let (evicted, evicted_bytes) = if m.store.evicted.is_empty() {
+            (Vec::new(), 0)
         } else {
-            std::mem::take(&mut m.store.evicted)
+            (
+                std::mem::take(&mut m.store.evicted),
+                std::mem::take(&mut m.store.evicted_bytes),
+            )
         };
-        (res, evicted)
+        (res, evicted, evicted_bytes)
     };
     if !evicted.is_empty() {
-        crate::host::retire_release(0, evicted);
+        crate::host::retire_release(usize::try_from(evicted_bytes).unwrap_or(usize::MAX), evicted);
     }
     res
 }
@@ -1639,6 +1642,9 @@ struct Store {
     /// so `ID3D12Resource::Release` / D3D12MA frees never stall `with_mips` or
     /// the render thread.
     evicted: Vec<Arc<Hosted>>,
+    /// Total VRAM bytes of textures currently queued in `evicted` so
+    /// `host::retire_release` accurately enforces `REAPER_BYTE_BUDGET`.
+    evicted_bytes: u64,
 }
 
 static EMERGENCY_TRIM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1697,6 +1703,8 @@ impl Store {
             add(SUPERSEDED, 1);
         }
         if let Some(old) = self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes }) {
+            let old_bytes = if old.bytes > 0 { old.bytes } else { old.hosted.bytes().unwrap_or(0) };
+            self.evicted_bytes = self.evicted_bytes.saturating_add(old_bytes);
             self.evicted.push(old.hosted);
         }
         true
@@ -1817,6 +1825,7 @@ impl Store {
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         let bytes = s.bytes;
+        self.evicted_bytes = self.evicted_bytes.saturating_add(bytes);
         self.evicted.push(s.hosted);
         Some(bytes)
     }

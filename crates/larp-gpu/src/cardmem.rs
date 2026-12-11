@@ -312,9 +312,9 @@ const RECOVERY_MARGIN_MAX: u64 = 1024 << 20;
 pub(crate) const fn stage_policy(stage: u32) -> (u32, u32) {
     match stage {
         0 => (0, 0),
-        1 => (2048, 0),
-        2 => (1024, 0),
-        3 => (1024, 1),
+        1 => (2048, 1),
+        2 => (1024, 1),
+        3 => (1024, 2),
         _ => (512, 2),
     }
 }
