@@ -263,6 +263,8 @@ public class SanLauncherWindow : Window
     private string pendingUpdateVersion = null;
     private string pendingUpdateUrl = null;
     private string pendingUpdateAssetName = null;
+    private string pendingUpdateSha256 = null;
+    private string pendingUpdateChecksumsUrl = null;
 
     // Navigation & pages
     private readonly Dictionary<string, Border> navItems = new Dictionary<string, Border>();
@@ -3716,8 +3718,9 @@ public class SanLauncherWindow : Window
                 Version localVer = ParseSemVer(currentStr) ?? new Version(1, 1, 0, 0);
                 if (remoteVer == null) throw new Exception("Unrecognized release tag: " + tag);
 
-                string setupUrl = null, setupName = null;
-                string zipUrl = null, zipName = null;
+                string setupUrl = null, setupName = null, setupSha256 = null;
+                string zipUrl = null, zipName = null, zipSha256 = null;
+                string checksumsUrl = null;
                 ArrayList assets = rel.ContainsKey("assets") ? (rel["assets"] as ArrayList) : null;
                 if (assets != null)
                 {
@@ -3728,23 +3731,37 @@ public class SanLauncherWindow : Window
                         string name = a.ContainsKey("name") ? Convert.ToString(a["name"]) : "";
                         string dl = a.ContainsKey("browser_download_url") ? Convert.ToString(a["browser_download_url"]) : "";
                         if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(dl)) continue;
-                        if (name.EndsWith("-Setup.exe", StringComparison.OrdinalIgnoreCase) ||
-                            name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                        string digest = NormalizeSha256Hex(a.ContainsKey("digest") ? Convert.ToString(a["digest"]) : null);
+                        if (string.Equals(name, "SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase))
+                        {
+                            checksumsUrl = dl;
+                        }
+                        else if (name.EndsWith("-Setup.exe", StringComparison.OrdinalIgnoreCase) ||
+                                 name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
                         {
                             if (setupUrl == null || name.EndsWith("-Setup.exe", StringComparison.OrdinalIgnoreCase))
-                            { setupUrl = dl; setupName = name; }
+                            { setupUrl = dl; setupName = name; setupSha256 = digest; }
                         }
                         else if (name.EndsWith("-Portable.zip", StringComparison.OrdinalIgnoreCase) ||
                                  name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
                         {
                             if (zipUrl == null || name.EndsWith("-Portable.zip", StringComparison.OrdinalIgnoreCase))
-                            { zipUrl = dl; zipName = name; }
+                            { zipUrl = dl; zipName = name; zipSha256 = digest; }
                         }
                     }
                 }
 
-                string pickedUrl = preferInstaller ? (setupUrl ?? zipUrl) : (zipUrl ?? setupUrl);
-                string pickedName = preferInstaller ? (setupName ?? zipName) : (zipName ?? setupName);
+                string pickedUrl, pickedName, pickedSha256;
+                if (preferInstaller)
+                {
+                    if (setupUrl != null) { pickedUrl = setupUrl; pickedName = setupName; pickedSha256 = setupSha256; }
+                    else { pickedUrl = zipUrl; pickedName = zipName; pickedSha256 = zipSha256; }
+                }
+                else
+                {
+                    if (zipUrl != null) { pickedUrl = zipUrl; pickedName = zipName; pickedSha256 = zipSha256; }
+                    else { pickedUrl = setupUrl; pickedName = setupName; pickedSha256 = setupSha256; }
+                }
                 bool newer = remoteVer > localVer;
                 string cleanRemote = tag.TrimStart('v', 'V');
 
@@ -3758,6 +3775,8 @@ public class SanLauncherWindow : Window
                         pendingUpdateVersion = cleanRemote;
                         pendingUpdateUrl = pickedUrl;
                         pendingUpdateAssetName = pickedName;
+                        pendingUpdateSha256 = pickedSha256;
+                        pendingUpdateChecksumsUrl = checksumsUrl;
                         SetStatusText(lblUpdateStatus, "Update v" + cleanRemote + " available (" + pickedName + ").", "OkGreen");
                     }
                     else if (newer)
@@ -3765,6 +3784,8 @@ public class SanLauncherWindow : Window
                         pendingUpdateVersion = null;
                         pendingUpdateUrl = null;
                         pendingUpdateAssetName = null;
+                        pendingUpdateSha256 = null;
+                        pendingUpdateChecksumsUrl = null;
                         if (notify)
                             SetStatusText(lblUpdateStatus, "Release v" + cleanRemote + " found, but assets are still building.", "WarnAmber");
                     }
@@ -3773,6 +3794,8 @@ public class SanLauncherWindow : Window
                         pendingUpdateVersion = null;
                         pendingUpdateUrl = null;
                         pendingUpdateAssetName = null;
+                        pendingUpdateSha256 = null;
+                        pendingUpdateChecksumsUrl = null;
                         if (notify)
                             SetStatusText(lblUpdateStatus, "You are on the latest release (v" + currentStr + ").", "OkGreen");
                     }
@@ -3794,9 +3817,87 @@ public class SanLauncherWindow : Window
         });
     }
 
+    private static string NormalizeSha256Hex(string raw)
+    {
+        if (string.IsNullOrEmpty(raw)) return null;
+        string s = raw.Trim();
+        if (s.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+            s = s.Substring(7).Trim();
+        if (s.Length != 64) return null;
+        for (int i = 0; i < s.Length; i++)
+        {
+            char c = s[i];
+            bool isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!isHex) return null;
+        }
+        return s.ToLowerInvariant();
+    }
+
+    private static string ComputeFileSha256Hex(string filePath)
+    {
+        using (FileStream fs = File.OpenRead(filePath))
+        using (System.Security.Cryptography.SHA256 sha = System.Security.Cryptography.SHA256.Create())
+        {
+            byte[] hash = sha.ComputeHash(fs);
+            StringBuilder sb = new StringBuilder(hash.Length * 2);
+            for (int i = 0; i < hash.Length; i++)
+                sb.Append(hash[i].ToString("x2", CultureInfo.InvariantCulture));
+            return sb.ToString();
+        }
+    }
+
+    private static string ParseSha256Sums(string content, string assetName)
+    {
+        if (string.IsNullOrEmpty(content) || string.IsNullOrEmpty(assetName)) return null;
+        string[] lines = content.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+        for (int i = 0; i < lines.Length; i++)
+        {
+            string line = lines[i].Trim();
+            if (line.Length == 0 || line[0] == '#') continue;
+            int sep = line.IndexOfAny(new char[] { ' ', '\t' });
+            if (sep <= 0) continue;
+            string hashPart = NormalizeSha256Hex(line.Substring(0, sep));
+            if (hashPart == null) continue;
+            string namePart = line.Substring(sep).Trim();
+            if (namePart.StartsWith("*", StringComparison.Ordinal))
+                namePart = namePart.Substring(1).Trim();
+            string baseName = System.IO.Path.GetFileName(namePart.Replace('/', '\\'));
+            if (string.Equals(namePart, assetName, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(baseName, assetName, StringComparison.OrdinalIgnoreCase))
+            {
+                return hashPart;
+            }
+        }
+        return null;
+    }
+
     private void InstallPendingUpdate()
     {
         if (updateInstallRunning || string.IsNullOrEmpty(pendingUpdateUrl)) return;
+        if (warmupRunning)
+        {
+            MessageBox.Show("Shader warmup is currently running. Please stop or wait for shader warmup to finish before installing an update.",
+                "Update Blocked", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        bool larpRunning = false;
+        try
+        {
+            Process[] larpProcs = Process.GetProcessesByName("larp");
+            larpRunning = (larpProcs != null && larpProcs.Length > 0);
+            if (larpProcs != null)
+            {
+                for (int i = 0; i < larpProcs.Length; i++)
+                    try { larpProcs[i].Dispose(); } catch { }
+            }
+        }
+        catch { }
+        if (larpRunning)
+        {
+            MessageBox.Show("An active game session (larp.exe) is currently running. Please close the game before installing an update.",
+                "Update Blocked", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
         if (IsInsideLarpSourceRepo(baseDir))
         {
             MessageBox.Show("Self-update is disabled when running inside a source repository.", "Source Tree Detected", MessageBoxButton.OK, MessageBoxImage.Warning);
@@ -3809,8 +3910,10 @@ public class SanLauncherWindow : Window
         updateInstallRunning = true;
         string url = pendingUpdateUrl;
         string assetName = pendingUpdateAssetName ?? "update.bin";
-        bool isInstaller = File.Exists(System.IO.Path.Combine(baseDir, "unins000.exe")) &&
-                           assetName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
+        string expectedSha256 = pendingUpdateSha256;
+        string checksumsUrl = pendingUpdateChecksumsUrl;
+        bool hasUninstaller = File.Exists(System.IO.Path.Combine(baseDir, "unins000.exe"));
+        bool isExe = assetName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
 
         if (pbAppUpdate != null) { pbAppUpdate.Value = 0; pbAppUpdate.Visibility = Visibility.Visible; }
         SetStatusText(lblUpdateStatus, "Downloading " + assetName + "...", "WarnAmber");
@@ -3836,16 +3939,36 @@ public class SanLauncherWindow : Window
                     catch { }
                 });
 
-                if (isInstaller)
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    SetStatusText(lblUpdateStatus, "Verifying SHA-256 integrity...", "WarnAmber");
+                }));
+
+                string actualSha256 = ComputeFileSha256Hex(dlPath);
+                string resolvedExpected = NormalizeSha256Hex(expectedSha256);
+                if (string.IsNullOrEmpty(resolvedExpected) && !string.IsNullOrEmpty(checksumsUrl))
+                {
+                    string sumsPath = System.IO.Path.Combine(tempWork, "SHA256SUMS.txt");
+                    DownloadFileWithProgress(checksumsUrl, sumsPath, delegate(int pct) { });
+                    string sumsText = File.ReadAllText(sumsPath, Encoding.UTF8);
+                    resolvedExpected = ParseSha256Sums(sumsText, assetName);
+                }
+                if (string.IsNullOrEmpty(resolvedExpected))
+                    throw new Exception("SHA-256 verification failed: no trusted checksum found for " + assetName + ".");
+                if (!string.Equals(actualSha256, resolvedExpected, StringComparison.OrdinalIgnoreCase))
+                    throw new Exception("SHA-256 mismatch for " + assetName + " (expected " + resolvedExpected.Substring(0, 12) + "..., got " + actualSha256.Substring(0, 12) + "...).");
+
+                if (isExe)
                 {
                     Dispatcher.BeginInvoke(new Action(delegate
                     {
                         try
                         {
-                            SetStatusText(lblUpdateStatus, "Launching silent installer...", "OkGreen");
+                            SetStatusText(lblUpdateStatus, hasUninstaller ? "Launching silent installer..." : "Launching interactive installer...", "OkGreen");
                             ProcessStartInfo psi = new ProcessStartInfo();
                             psi.FileName = dlPath;
-                            psi.Arguments = "/SILENT /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /NORESTART";
+                            if (hasUninstaller)
+                                psi.Arguments = "/SILENT /CLOSEAPPLICATIONS /NORESTART";
                             psi.UseShellExecute = true;
                             Process.Start(psi);
                             windowClosing = true;
@@ -3938,24 +4061,44 @@ public class SanLauncherWindow : Window
             "$src = '" + srcRoot.Replace("'", "''") + "'",
             "$dst = '" + targetDir.Replace("'", "''") + "'",
             "$tmp = '" + tempWork.Replace("'", "''") + "'",
+            "function Copy-WithRetry {",
+            "  param([string]$From, [string]$To)",
+            "  for ($attempt = 1; $attempt -le 10; $attempt++) {",
+            "    try {",
+            "      Copy-Item -LiteralPath $From -Destination $To -Force -ErrorAction Stop",
+            "      return $true",
+            "    } catch {",
+            "      if ($attempt -eq 10) { return $false }",
+            "      Start-Sleep -Milliseconds 300",
+            "    }",
+            "  }",
+            "  return $false",
+            "}",
             "$deadline = (Get-Date).AddSeconds(30)",
             "while ((Get-Process -Id $parentPid -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) { Start-Sleep -Milliseconds 250 }",
             "Start-Sleep -Milliseconds 300",
             "foreach ($dir in @('bin', 'shaders', 'locales')) {",
             "  $s = Join-Path $src $dir",
-            "  if (Test-Path $s) {",
+            "  if (Test-Path -LiteralPath $s) {",
             "    $d = Join-Path $dst $dir",
             "    New-Item -ItemType Directory -Force -Path $d | Out-Null",
-            "    Copy-Item -Path (Join-Path $s '*') -Destination $d -Recurse -Force",
+            "    $sPrefix = $s.TrimEnd('\\') + '\\'",
+            "    Get-ChildItem -LiteralPath $s -Recurse -File | ForEach-Object {",
+            "      $rel = $_.FullName.Substring($sPrefix.Length)",
+            "      $destFile = Join-Path $d $rel",
+            "      $destParent = Split-Path -Parent $destFile",
+            "      if (-not (Test-Path -LiteralPath $destParent)) { New-Item -ItemType Directory -Force -Path $destParent | Out-Null }",
+            "      Copy-WithRetry -From $_.FullName -To $destFile | Out-Null",
+            "    }",
             "  }",
             "}",
             "foreach ($f in @('version.txt', 'README.md', 'LICENSE', 'SanLauncher.exe')) {",
             "  $sf = Join-Path $src $f",
-            "  if (Test-Path $sf) { Copy-Item -Path $sf -Destination (Join-Path $dst $f) -Force }",
+            "  if (Test-Path -LiteralPath $sf) { Copy-WithRetry -From $sf -To (Join-Path $dst $f) | Out-Null }",
             "}",
             "$exe = Join-Path $dst 'SanLauncher.exe'",
-            "if (Test-Path $exe) { Start-Process -FilePath $exe -WorkingDirectory $dst }",
-            "if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue }",
+            "if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe -WorkingDirectory $dst }",
+            "if (Test-Path -LiteralPath $tmp) { Remove-Item -Recurse -Force -LiteralPath $tmp -ErrorAction SilentlyContinue }",
             "Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue"
         };
         File.WriteAllText(scriptPath, string.Join(Environment.NewLine, psLines), new UTF8Encoding(false));
