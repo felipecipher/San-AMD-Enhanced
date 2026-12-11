@@ -43,6 +43,10 @@ pub enum Target {
     Sharpening,
     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
     Exposure,
+    /// HUD placement on ultrawide outputs (`larp_gpu::hud_layout`): 0 centered, 1 screen edges.
+    HudPlacement,
+    /// HUD scale (`larp_gpu::hud_layout`): 0.5 (50%) to 1.5 (150%).
+    HudScale,
     /// The window as a borderless one over its monitor (`larp_gpu::host::ask_borderless`):
     /// 0 off, 1 on.
     Borderless,
@@ -81,6 +85,8 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
+            Target::HudPlacement => Some("centered"),
+            Target::HudScale => Some("100%"),
             Target::Borderless => Some("as the window is (Alt+Enter switches)"),
             Target::Reflex => Some("on"),
             Target::AntiLag2 => Some("off"),
@@ -105,6 +111,8 @@ impl Target {
             | Target::Upscaler
             | Target::Sharpening
             | Target::Exposure
+            | Target::HudPlacement
+            | Target::HudScale
             | Target::Borderless
             | Target::FrameGeneration
             | Target::FrameGenerator
@@ -128,6 +136,43 @@ pub const fn size(width: u32, height: u32) -> f64 {
 pub fn size_of(v: f64) -> (u32, u32) {
     let n = v as u64;
     ((n >> 16) as u32, (n & 0xFFFF) as u32)
+}
+
+/// True when `(w, h)` is a valid non-16:9 output aspect (16:10, 21:9, 32:9, etc.).
+pub fn is_non_16_9((w, h): (u32, u32)) -> bool {
+    w != 0 && h != 0 && u64::from(w) * 9 != u64::from(h) * 16
+}
+
+/// Parses a resolution preset (`4k`, `2160p`, `1440p`, `1080p`, `936p`, `720p`) or
+/// `WxH` string, rounding custom dimensions down to multiples of 8 pixels.
+pub fn parse_resolution(raw: &str) -> Option<(u32, u32)> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if t.eq_ignore_ascii_case("4k") || t.eq_ignore_ascii_case("2160p") {
+        return Some((3840, 2160));
+    }
+    if t.eq_ignore_ascii_case("1440p") {
+        return Some((2560, 1440));
+    }
+    if t.eq_ignore_ascii_case("1080p") {
+        return Some((1920, 1080));
+    }
+    if t.eq_ignore_ascii_case("936p") {
+        return Some((1664, 936));
+    }
+    if t.eq_ignore_ascii_case("720p") {
+        return Some((1280, 720));
+    }
+    let (lw, lh) = t
+        .split_once(['x', 'X', '×'])
+        .map(|(a, b)| (a.trim(), b.trim()))?;
+    let w = lw.parse::<u32>().ok()?;
+    let h = lh.parse::<u32>().ok()?;
+    let rw = w & !7;
+    let rh = h & !7;
+    (rw >= 640 && rh >= 360 && rw <= 16384 && rh <= 16384).then_some((rw, rh))
 }
 
 /// When a changed value reaches the game.
@@ -258,9 +303,45 @@ pub const SETTINGS: &[Setting] = &[
             c("1920x1080", size(1920, 1080)),
             c("1664x936", size(1664, 936)),
             c("1280x720", size(1280, 720)),
+            c("3840x2400", size(3840, 2400)),
+            c("2560x1600", size(2560, 1600)),
+            c("1920x1200", size(1920, 1200)),
+            c("5120x2160", size(5120, 2160)),
+            c("3840x1600", size(3840, 1600)),
+            c("3440x1440", size(3440, 1440)),
+            c("2560x1080", size(2560, 1080)),
+            c("7680x2160", size(7680, 2160)),
+            c("5120x1440", size(5120, 1440)),
+            c("3840x1080", size(3840, 1080)),
         ],
         when: When::Start("the title makes its window and back buffers at this size once, at start"),
         env: Some("LARP_RESOLUTION"),
+    },
+    Setting {
+        key: "hud_placement",
+        page: Page::Picture,
+        label: "HUD placement",
+        about: "Places ultrawide HUD elements either centered within 16:9 or anchored toward the screen edges.",
+        target: Target::HudPlacement,
+        choices: &[c("centered", 0.0), c("screen edges", 1.0)],
+        when: When::Now,
+        env: Some("LARP_HUD_PLACEMENT"),
+    },
+    Setting {
+        key: "hud_scale",
+        page: Page::Picture,
+        label: "HUD scale",
+        about: "Scales minimap and HUD viewport size on native ultrawide/non-16:9 outputs (50% to 150%).",
+        target: Target::HudScale,
+        choices: &[
+            c("50%", 0.5),
+            c("75%", 0.75),
+            c("100%", 1.0),
+            c("125%", 1.25),
+            c("150%", 1.5),
+        ],
+        when: When::Now,
+        env: Some("LARP_HUD_SCALE"),
     },
     Setting {
         key: "frame_rate",

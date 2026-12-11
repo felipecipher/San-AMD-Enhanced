@@ -96,10 +96,11 @@ fn pinned_version() -> Option<(u64, String)> {
     PINNED
         .get_or_init(|| {
             let asked = std::env::var("LARP_FSR_FG_VERSION").ok().map(|v| v.trim().to_owned()).unwrap_or_default();
-            let asked = if asked.is_empty() || asked.eq_ignore_ascii_case("default") {
-                // Under AMD's swap chain, which takes 3.1 unless asked ([`wrap`]), the frame
-                // generation of the same line: 4.0 on an RX 9070 XT took the card down there.
-                if !proxy_asked() {
+            let auto_safe = asked.is_empty() || asked.eq_ignore_ascii_case("default");
+            let asked = if auto_safe {
+                // Under AMD's swap chain, or on non-RDNA 4 AMD GPUs (RX 6000/7000), default safely to 3.1
+                // instead of letting 4.0 / WMMA paths run on unsupported hardware.
+                if !proxy_asked() && !crate::amdgen::is_non_rdna4_amd() {
                     return None;
                 }
                 "3.1".to_owned()
@@ -109,7 +110,13 @@ fn pinned_version() -> Option<(u64, String)> {
             let offered = ffx::versions(ffx::CREATE_FRAMEGENERATION);
             let found = offered.iter().find(|(_, name)| name.contains(asked.as_str())).cloned();
             match &found {
-                Some((_, name)) => tracing::info!(asked, version = %name, "FSR frame generation: version pinned by LARP_FSR_FG_VERSION"),
+                Some((_, name)) => {
+                    if auto_safe {
+                        tracing::info!(version = %name, "FSR frame generation: defaulting safely to 3.1");
+                    } else {
+                        tracing::info!(asked, version = %name, "FSR frame generation: version pinned by LARP_FSR_FG_VERSION");
+                    }
+                }
                 None => tracing::warn!(
                     asked,
                     offered = ?offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),

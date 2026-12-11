@@ -163,12 +163,17 @@ pub fn run(
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     if let Some(res) = larp_hle::settings::requested_resolution() {
-        crate::hooks::ui_pool_for_resolution(
-            &hash,
-            image.base(),
-            matches!(console, Console::SeriesS),
-            res,
-        );
+        let series_s = matches!(console, Console::SeriesS);
+        if larp_game::settings::is_non_16_9(res) {
+            // SAFETY: the mapped image is live and no title thread has started.
+            unsafe { crate::hooks::ultrawide_output(&hash, image.base(), series_s, res, (3840, 2160))? };
+            let _ = larp_core::NATIVE_OUTPUT.set(res);
+            println!("resolution     native SDR display mode {}x{}", res.0, res.1);
+        } else {
+            crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
+        }
+    } else if matches!(console, Console::SeriesS) {
+        larp_hle::modules::d3d12x::set_default_present_cap(1920, 1080);
     }
     larp_loader::report_crashes();
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));

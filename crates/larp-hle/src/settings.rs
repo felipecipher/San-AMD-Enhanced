@@ -40,6 +40,8 @@ struct Opt {
     def: &'static Setting,
     /// The file's value.
     wanted: Pick,
+    /// Explicit custom `WxH` resolution outside preset `choices` (rounded down to multiples of 8).
+    custom_value: Option<f64>,
     /// What this run puts into the title: the file's value at the start for
     /// an option that takes effect at the next start, the last one given to
     /// the title for one that takes effect at once.
@@ -62,6 +64,7 @@ impl Opt {
             .as_ref()
             .map(|e| e.1)
             .or_else(|| self.running.map(|i| self.def.choices[i].value))
+            .or(self.custom_value)
     }
 
     /// When a change takes effect in this run. One of the layer's own
@@ -90,6 +93,16 @@ impl Opt {
                 None => "title".to_owned(),
             },
         }
+    }
+
+    /// Display text for the row's saved value when not actively cycling choices.
+    pub(super) fn display_current(&self) -> String {
+        if self.wanted.is_none()
+            && let Some(v) = self.custom_value
+        {
+            return self.number(v);
+        }
+        self.display_text(self.wanted)
     }
 
     /// Display text for the F10 overlay menu (localised, unlike [`Self::text`]).
@@ -188,17 +201,40 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 /// The choice of `s` whose text is `value` (any case) or whose number it
 /// is; `Some(None)` for `default`, `None` if it is neither.
 fn parse(s: &Setting, value: &str) -> Option<Pick> {
-    if value.eq_ignore_ascii_case("default") {
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("default") {
         return Some(None);
+    }
+    if s.target == Target::HudPlacement && trimmed.eq_ignore_ascii_case("screen_edges") {
+        return s.choices.iter().position(|c| c.value == 1.0).map(Some);
+    }
+    if matches!(s.target, Target::OutputSize { .. })
+        && let Some((w, h)) = larp_game::settings::parse_resolution(trimmed)
+    {
+        return s
+            .choices
+            .iter()
+            .position(|c| size_of(c.value) == (w, h))
+            .map(Some);
     }
     if let Some(i) = s
         .choices
         .iter()
-        .position(|c| c.text.eq_ignore_ascii_case(value))
+        .position(|c| c.text.eq_ignore_ascii_case(trimmed))
     {
         return Some(Some(i));
     }
-    let n = value.parse::<f64>().ok()?;
+    if s.target == Target::HudScale
+        && let Ok(n) = trimmed.trim_end_matches('%').trim().parse::<f64>()
+    {
+        let normalized = if n > 5.0 { n / 100.0 } else { n };
+        return s
+            .choices
+            .iter()
+            .position(|c| (c.value - normalized).abs() < 1e-4)
+            .map(Some);
+    }
+    let n = trimmed.parse::<f64>().ok()?;
     s.choices
         .iter()
         .position(|c| (c.value - n).abs() < 1e-4)
@@ -208,7 +244,13 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
-    let text = std::env::var(var).ok()?;
+    let text = if matches!(s.target, Target::OutputSize { .. }) {
+        ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", var]
+            .into_iter()
+            .find_map(|name| std::env::var(name).ok())?
+    } else {
+        std::env::var(var).ok()?
+    };
     let value = match s.target {
         Target::UpscalerScale => text
             .trim()
@@ -245,6 +287,23 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
         // One of the option's own values, by its text.
+        Target::HudPlacement => match text.trim() {
+            "0" => Some(0.0),
+            "1" => Some(1.0),
+            t if t.eq_ignore_ascii_case("screen_edges") => Some(1.0),
+            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
+        Target::HudScale => {
+            let trimmed = text.trim();
+            if let Some(found) = s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(trimmed)) {
+                Some(found.value)
+            } else if let Ok(n) = trimmed.trim_end_matches('%').trim().parse::<f64>() {
+                let normalized = if n > 5.0 { n / 100.0 } else { n };
+                (0.5..=1.5).contains(&normalized).then_some(normalized)
+            } else {
+                None
+            }
+        }
         Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // Also the switch's old numbers, which the documented variable
         // takes: 0 off, 1 on.
@@ -262,8 +321,13 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "4" => Some(3.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        // One of the title's sizes, by its text (`2560x1440`).
-        Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        // One of the title's sizes (`2560x1440`, `3440x1440`, presets, or custom `WxH` rounded down to 8).
+        Target::OutputSize { .. } => s
+            .choices
+            .iter()
+            .find(|c| c.text.eq_ignore_ascii_case(text.trim()))
+            .map(|c| c.value)
+            .or_else(|| larp_game::settings::parse_resolution(&text).map(|(w, h)| size(w, h))),
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
         Target::TextureDetail | Target::FirstPerson | Target::DarnerMouse | Target::WeatherFix => match text.trim() {
@@ -310,6 +374,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
+        Target::HudPlacement => larp_gpu::ask_hud_placement(value.unwrap_or(0.0)),
+        Target::HudScale => larp_gpu::ask_hud_scale(value.unwrap_or(1.0)),
         Target::Borderless => larp_gpu::ask_borderless(value.map(|v| v >= 0.5)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
@@ -348,6 +414,8 @@ fn display_choice(target: Target, text: &str) -> String {
         "full" => Some("menu.choice.full"),
         "1 level down" => Some("menu.choice.1_level_down"),
         "2 levels down" => Some("menu.choice.2_levels_down"),
+        "centered" => Some("menu.choice.centered"),
+        "screen edges" => Some("menu.choice.screen_edges"),
         "auto" => Some("menu.choice.auto"),
         _ => None,
     };
@@ -365,6 +433,7 @@ fn ours_status(target: Target) -> String {
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
+        Target::HudPlacement | Target::HudScale => String::new(),
         Target::Borderless => larp_gpu::borderless_status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
@@ -391,15 +460,10 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
     let guard = state();
     let s = guard.as_ref()?;
     for o in &s.opts {
-        if matches!(o.def.target, Target::OutputSize { .. }) {
-            let val = o
-                .env
-                .as_ref()
-                .map(|(_, v)| *v)
-                .or_else(|| o.running.map(|i| o.def.choices[i].value));
-            if let Some(v) = val {
-                return Some(size_of(v));
-            }
+        if matches!(o.def.target, Target::OutputSize { .. })
+            && let Some(v) = o.written()
+        {
+            return Some(size_of(v));
         }
     }
     None
@@ -436,6 +500,7 @@ pub fn load(path: PathBuf) {
         .map(|def| Opt {
             def,
             wanted: None,
+            custom_value: None,
             running: None,
             queued: None,
             title: None,
@@ -459,7 +524,25 @@ pub fn load(path: PathBuf) {
             continue;
         };
         match parse(o.def, e.value) {
-            Some(pick) => o.wanted = pick,
+            Some(pick) => {
+                o.wanted = pick;
+                o.custom_value = None;
+            }
+            None if matches!(o.def.target, Target::OutputSize { .. }) => {
+                if let Some((w, h)) = larp_game::settings::parse_resolution(e.value) {
+                    o.wanted = None;
+                    o.custom_value = Some(size(w, h));
+                } else {
+                    tracing::warn!(
+                        "settings: {} line {}: `{}` is not a value of {} ({}), ignored",
+                        path.display(),
+                        e.line,
+                        e.value,
+                        e.key,
+                        file::values(o.def)
+                    );
+                }
+            }
             None => tracing::warn!(
                 "settings: {} line {}: `{}` is not a value of {} ({}), ignored",
                 path.display(),
@@ -472,6 +555,11 @@ pub fn load(path: PathBuf) {
     }
     for o in &mut opts {
         o.running = o.wanted;
+        if matches!(o.def.target, Target::OutputSize { .. })
+            && let Some((w, h)) = o.written().map(size_of)
+        {
+            larp_gpu::set_present_size(w, h);
+        }
         if o.def.target != Target::Language || o.written().is_some() {
             ours(o.def.target, o.written());
         }
@@ -509,10 +597,11 @@ pub fn load(path: PathBuf) {
         }
     );
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
-        let given = match (&o.env, o.running) {
-            (Some((_, v)), _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
-            (None, Some(i)) => format!("{} from {}", o.def.choices[i].text, path.display()),
-            (None, None) => "the title's own, its saved setting".to_owned(),
+        let given = match (&o.env, o.running, o.custom_value) {
+            (Some((_, v)), _, _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
+            (None, Some(i), _) => format!("{} from {}", o.def.choices[i].text, path.display()),
+            (None, None, Some(v)) => format!("{} (custom) from {}", o.number(v), path.display()),
+            (None, None, None) => "the title's own, its saved setting".to_owned(),
         };
         println!("resolution     the title's output size this run: {given}");
     }
@@ -678,6 +767,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Upscaler
             | Target::Sharpening
             | Target::Exposure
+            | Target::HudPlacement
+            | Target::HudScale
             | Target::Borderless
             | Target::FrameGeneration
             | Target::FrameGenerator
@@ -719,6 +810,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Upscaler
             | Target::Sharpening
             | Target::Exposure
+            | Target::HudPlacement
+            | Target::HudScale
             | Target::Borderless
             | Target::FrameGeneration
             | Target::FrameGenerator
@@ -931,5 +1024,31 @@ mod tests {
         assert_eq!(parse(s, "0"), Some(Some(0)));
         assert_eq!(parse(s, "1"), Some(Some(1)));
         assert_eq!(parse(s, "boost"), None);
+    }
+
+    #[test]
+    fn ultrawide_presets_custom_rounding_and_hud_options_parse() {
+        let res = SETTINGS.iter().find(|s| s.key == "resolution").expect("resolution");
+        for label in ["3440x1440", "5120x1440", "1920x1200", "2560x1080", "7680x2160"] {
+            assert!(parse(res, label).flatten().is_some(), "{label} preset missing");
+        }
+        assert_eq!(larp_game::settings::parse_resolution("3445x1443"), Some((3440, 1440)));
+        assert_eq!(larp_game::settings::parse_resolution("2880x1200"), Some((2880, 1200)));
+        assert!(larp_game::settings::is_non_16_9((3440, 1440)));
+        assert!(larp_game::settings::is_non_16_9((5120, 1440)));
+        assert!(larp_game::settings::is_non_16_9((1920, 1200)));
+        assert!(!larp_game::settings::is_non_16_9((3840, 2160)));
+        assert!(!larp_game::settings::is_non_16_9((1664, 936)));
+
+        let placement = SETTINGS.iter().find(|s| s.key == "hud_placement").expect("hud_placement");
+        assert_eq!(parse(placement, "centered"), Some(Some(0)));
+        assert_eq!(parse(placement, "screen edges"), Some(Some(1)));
+        assert_eq!(parse(placement, "screen_edges"), Some(Some(1)));
+
+        let scale = SETTINGS.iter().find(|s| s.key == "hud_scale").expect("hud_scale");
+        assert_eq!(parse(scale, "50%"), Some(Some(0)));
+        assert_eq!(parse(scale, "100%"), Some(Some(2)));
+        assert_eq!(parse(scale, "150%"), Some(Some(4)));
+        assert_eq!(parse(scale, "0.75"), Some(Some(1)));
     }
 }

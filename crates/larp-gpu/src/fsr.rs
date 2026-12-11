@@ -124,11 +124,43 @@ pub fn ready() -> bool {
 /// The version the last context made runs, as the runtime names it.
 static RUNNING: Mutex<Option<String>> = Mutex::new(None);
 
+/// Resolves the preferred FSR upscaler version from `LARP_FSR_VERSION`, or
+/// defaults non-RDNA 4 AMD GPUs safely to FSR 3.1 when no explicit override is set.
+fn selected_upscale_version() -> Option<(u64, String, bool)> {
+    let want = std::env::var("LARP_FSR_VERSION")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"));
+    let offered = ffx::versions(ffx::CREATE_UPSCALE);
+    if let Some(want) = want {
+        return offered
+            .into_iter()
+            .find(|(_, name)| name == &want || name.starts_with(&format!("{want}.")))
+            .map(|(id, name)| (id, name, true));
+    }
+    if crate::amdgen::is_non_rdna4_amd() {
+        return offered
+            .iter()
+            .find(|(_, name)| name == "3.1" || name.starts_with("3.1."))
+            .or_else(|| offered.iter().find(|(_, name)| name.starts_with("3.")))
+            .cloned()
+            .map(|(id, name)| (id, name, false));
+    }
+    None
+}
+
 /// The FSR version that answers: the one the last context made runs, else
-/// the newest the runtime offers (the one it picks).
+/// the newest the runtime offers (or the safe non-RDNA 4 default).
 pub fn version() -> Option<String> {
     let running = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    running.or_else(|| if ready() { ffx::versions(ffx::CREATE_UPSCALE).into_iter().next().map(|v| v.1) } else { None })
+    running.or_else(|| {
+        if !ready() {
+            return None;
+        }
+        selected_upscale_version()
+            .map(|(_, name, _)| name)
+            .or_else(|| ffx::versions(ffx::CREATE_UPSCALE).into_iter().next().map(|v| v.1))
+    })
 }
 
 /// The runtime's context. Destroyed when the last share goes: the title's
@@ -233,22 +265,17 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
-    let mut override_desc = std::env::var("LARP_FSR_VERSION")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .and_then(|want| {
-            ffx::versions(ffx::CREATE_UPSCALE)
-                .into_iter()
-                .find(|(_, name)| name == &want || name.starts_with(&format!("{want}.")))
-                .map(|(id, name)| {
-                    tracing::info!(requested = %want, selected = %name, id = format_args!("{id:#x}"), "FSR: overriding upscaler version (LARP_FSR_VERSION)");
-                    ffx::OverrideVersion {
-                        header: Header::new(ffx::OVERRIDE_VERSION),
-                        version_id: id,
-                    }
-                })
-        });
+    let mut override_desc = selected_upscale_version().map(|(id, name, from_env)| {
+        if from_env {
+            tracing::info!(selected = %name, id = format_args!("{id:#x}"), "FSR: overriding upscaler version (LARP_FSR_VERSION)");
+        } else {
+            tracing::info!(selected = %name, id = format_args!("{id:#x}"), "FSR: defaulting non-RDNA 4 AMD GPU to FSR 3.1");
+        }
+        ffx::OverrideVersion {
+            header: Header::new(ffx::OVERRIDE_VERSION),
+            version_id: id,
+        }
+    });
     if version.is_some() {
         backend.header.next = &mut version_desc.header;
         if let Some(ref mut ov) = override_desc {

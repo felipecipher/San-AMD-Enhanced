@@ -14,3 +14,6 @@ pub mod runinfo;
 
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};
+
+/// Native display output `(width, height)` requested at startup for non-16:9 / ultrawide modes.
+pub static NATIVE_OUTPUT: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();

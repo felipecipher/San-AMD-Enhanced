@@ -276,6 +276,10 @@ public class SanLauncherWindow : Window
     private ComboBox cmbQuickRes;
     private ComboBox cmbQuickFsr;
     private ComboBox cmbQuickFps;
+    private ComboBox cmbQuickHudPlacement;
+    private ComboBox cmbQuickHudScale;
+    private TextBox txtQuickCustomRes;
+    private TextBox txtSettingsCustomRes;
     private Button btnPlayWarmup;
     private Border cardPlayWarmup;
     private ProgressBar pbPlayWarmup;
@@ -328,7 +332,20 @@ public class SanLauncherWindow : Window
     private static readonly string[] Gamma31 = BuildRangeChoices(0, 30);
     private static readonly string[] FpsChoices = new string[] { "Default (F10)", "30", "40", "45", "60", "120", "240" };
     private static readonly string[] PreloadThreadChoices = new string[] { "Auto", "low", "medium", "high", "max" };
-    private static readonly string[] ResolutionChoices = new string[] { "default", "3840x2160", "2560x1440", "1920x1080", "1664x936", "1280x720" };
+    private static readonly string[] ResolutionChoices = new string[]
+    {
+        "default",
+        // 16:9
+        "3840x2160", "2560x1440", "1920x1080", "1664x936", "1280x720",
+        // 16:10
+        "3840x2400", "2560x1600", "1920x1200",
+        // 21:9
+        "5120x2160", "3840x1600", "3440x1440", "2560x1080",
+        // 32:9
+        "7680x2160", "5120x1440", "3840x1080"
+    };
+    private static readonly string[] HudPlacementChoices = new string[] { "default", "centered", "screen edges" };
+    private static readonly string[] HudScaleChoices = new string[] { "default", "50%", "75%", "100%", "125%", "150%" };
     private static readonly string[] FsrQualityRawChoices = new string[] { "default", "native", "ultra quality", "quality", "balanced", "performance", "ultra performance" };
 
     private static string[] BuildRangeChoices(int min, int max)
@@ -346,6 +363,8 @@ public class SanLauncherWindow : Window
         // ==================== [picture] ====================
         new F10Option("picture", "language", "Picture", "Overlay Language", new string[] { "default", "en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW" }),
         new F10Option("picture", "resolution", "Picture", "Output Resolution", ResolutionChoices),
+        new F10Option("picture", "hud_placement", "Picture", "HUD Placement", HudPlacementChoices),
+        new F10Option("picture", "hud_scale", "Picture", "HUD Scale", HudScaleChoices),
         new F10Option("picture", "frame_rate", "Picture", "Frame-rate Cap (F10)", new string[] { "default", "30", "40", "60" }),
         new F10Option("picture", "upscaler", "Picture", "Upscaler", new string[] { "default", "off", "fsr" }),
         new F10Option("picture", "upscaler_mode", "Picture", "FSR Quality Mode", FsrQualityRawChoices),
@@ -1079,6 +1098,51 @@ public class SanLauncherWindow : Window
         catch { }
     }
 
+    private bool IsAmdGpu()
+    {
+        if (detectedVendorId == 0x1002)
+            return true;
+        if (detectedVendorId == 0 && !string.IsNullOrEmpty(detectedGpuName) &&
+            (detectedGpuName.IndexOf("Radeon", StringComparison.OrdinalIgnoreCase) >= 0 ||
+             detectedGpuName.IndexOf("AMD", StringComparison.OrdinalIgnoreCase) >= 0))
+            return true;
+        return false;
+    }
+
+    private bool IsRdna2Gpu()
+    {
+        if (IsAmdGpu() &&
+            ((detectedDeviceId >= 0x73A0 && detectedDeviceId <= 0x73FF) ||
+             (detectedDeviceId >= 0x7420 && detectedDeviceId <= 0x743F)))
+            return true;
+        if (!string.IsNullOrEmpty(detectedGpuName) && IsAmdGpu())
+        {
+            string[] tokens = new string[] { "RX 6", "6950", "6900", "6800", "6750", "6700", "6650", "6600", "6500", "6400" };
+            for (int i = 0; i < tokens.Length; i++)
+            {
+                if (detectedGpuName.IndexOf(tokens[i], StringComparison.OrdinalIgnoreCase) >= 0)
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private bool IsRdna3Gpu()
+    {
+        if (IsAmdGpu() && detectedDeviceId >= 0x7440 && detectedDeviceId <= 0x749F)
+            return true;
+        if (!string.IsNullOrEmpty(detectedGpuName) && IsAmdGpu())
+        {
+            string[] tokens = new string[] { "RX 7", "7900", "7800", "7700", "7600" };
+            for (int i = 0; i < tokens.Length; i++)
+            {
+                if (detectedGpuName.IndexOf(tokens[i], StringComparison.OrdinalIgnoreCase) >= 0)
+                    return true;
+            }
+        }
+        return false;
+    }
+
     private bool IsRdna4Gpu()
     {
         if (detectedDeviceId >= 0x7500 && detectedDeviceId <= 0x75FF && (detectedVendorId == 0x1002 || detectedVendorId == 0))
@@ -1089,6 +1153,37 @@ public class SanLauncherWindow : Window
              detectedGpuName.IndexOf("9060", StringComparison.OrdinalIgnoreCase) >= 0))
             return true;
         return false;
+    }
+
+    private bool IsNonRdna4AmdGpu()
+    {
+        return IsAmdGpu() && !IsRdna4Gpu();
+    }
+
+    private void ApplyAmdGpuGuardrails(ProcessStartInfo psi)
+    {
+        if (psi == null) return;
+        if (IsNonRdna4AmdGpu())
+        {
+            psi.EnvironmentVariables["LARP_FSR_VERSION"] = "3.1";
+            psi.EnvironmentVariables["LARP_FSR_FG_VERSION"] = "3.1";
+        }
+        else
+        {
+            psi.EnvironmentVariables.Remove("LARP_FSR_VERSION");
+            psi.EnvironmentVariables.Remove("LARP_FSR_FG_VERSION");
+        }
+
+        if (IsRdna2Gpu())
+        {
+            psi.EnvironmentVariables["LARP_HEAP_FIRST_LANE"] = "1";
+            psi.EnvironmentVariables["LARP_COMPILER_GUARD"] = "1";
+        }
+        else
+        {
+            psi.EnvironmentVariables.Remove("LARP_HEAP_FIRST_LANE");
+            psi.EnvironmentVariables.Remove("LARP_COMPILER_GUARD");
+        }
     }
 
     private string GetDetectedFsrLabel(out bool dllsReady, out string detail)
@@ -1116,8 +1211,18 @@ public class SanLauncherWindow : Window
 
         if (major >= 4 && IsRdna4Gpu())
         {
-            detail = "Upscaler DLL " + (string.IsNullOrEmpty(dllVerStr) ? "4.x" : dllVerStr) + " (RDNA 4)";
+            detail = "Upscaler DLL " + (string.IsNullOrEmpty(dllVerStr) ? "4.x" : dllVerStr) + " (RDNA 4 - full performance)";
             return "AMD FSR 4";
+        }
+        if (IsRdna2Gpu())
+        {
+            detail = "RDNA 2 (RX 6000) guardrail: FSR 3.1 + LARP_HEAP_FIRST_LANE=1 + LARP_COMPILER_GUARD=1";
+            return "AMD FSR 3.1 (RDNA 2 Safe)";
+        }
+        if (IsRdna3Gpu())
+        {
+            detail = "RDNA 3 (RX 7000) guardrail: safe FSR 3.1 default";
+            return "AMD FSR 3.1";
         }
         detail = "Upscaler DLL " + (string.IsNullOrEmpty(dllVerStr) ? "3.1" : dllVerStr) + " (FSR 3.1 fallback)";
         return "AMD FSR 3.1";
@@ -1397,6 +1502,118 @@ public class SanLauncherWindow : Window
         ComboBox settingsFsrCb;
         if (f10Combos.TryGetValue("upscaler_mode", out settingsFsrCb))
             PopulateComboChoices(settingsFsrCb, updated, curVal);
+    }
+
+    private static bool TryNormalizeCustomResolution(string raw, out string normalized, out int width, out int height)
+    {
+        normalized = "";
+        width = 0;
+        height = 0;
+        if (string.IsNullOrEmpty(raw)) return false;
+        string t = raw.Trim();
+        if (t.Equals("4k", StringComparison.OrdinalIgnoreCase) || t.Equals("2160p", StringComparison.OrdinalIgnoreCase))
+        { width = 3840; height = 2160; normalized = "3840x2160"; return true; }
+        if (t.Equals("1440p", StringComparison.OrdinalIgnoreCase))
+        { width = 2560; height = 1440; normalized = "2560x1440"; return true; }
+        if (t.Equals("1080p", StringComparison.OrdinalIgnoreCase))
+        { width = 1920; height = 1080; normalized = "1920x1080"; return true; }
+        if (t.Equals("936p", StringComparison.OrdinalIgnoreCase))
+        { width = 1664; height = 936; normalized = "1664x936"; return true; }
+        if (t.Equals("720p", StringComparison.OrdinalIgnoreCase))
+        { width = 1280; height = 720; normalized = "1280x720"; return true; }
+
+        int xIdx = t.IndexOfAny(new char[] { 'x', 'X', '\u00D7' });
+        if (xIdx <= 0 || xIdx >= t.Length - 1) return false;
+        int pw, ph;
+        if (!int.TryParse(t.Substring(0, xIdx).Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out pw) ||
+            !int.TryParse(t.Substring(xIdx + 1).Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out ph))
+            return false;
+
+        pw = (pw / 8) * 8;
+        ph = (ph / 8) * 8;
+        if (pw < 640 || ph < 360 || pw > 16384 || ph > 16384) return false;
+        width = pw;
+        height = ph;
+        normalized = pw.ToString(CultureInfo.InvariantCulture) + "x" + ph.ToString(CultureInfo.InvariantCulture);
+        return true;
+    }
+
+    private static string FormatResolutionLabel(string raw)
+    {
+        if (string.Equals(raw, "default", StringComparison.OrdinalIgnoreCase))
+            return "Auto (Default)";
+        if (raw == "3840x2160") return "16:9  -  3840x2160 (4K)";
+        if (raw == "2560x1440") return "16:9  -  2560x1440 (QHD)";
+        if (raw == "1920x1080") return "16:9  -  1920x1080 (FHD)";
+        if (raw == "1664x936")  return "16:9  -  1664x936";
+        if (raw == "1280x720")  return "16:9  -  1280x720 (HD)";
+        if (raw == "3840x2400") return "16:10 -  3840x2400";
+        if (raw == "2560x1600") return "16:10 -  2560x1600";
+        if (raw == "1920x1200") return "16:10 -  1920x1200";
+        if (raw == "5120x2160") return "21:9  -  5120x2160";
+        if (raw == "3840x1600") return "21:9  -  3840x1600";
+        if (raw == "3440x1440") return "21:9  -  3440x1440 (UWQHD)";
+        if (raw == "2560x1080") return "21:9  -  2560x1080";
+        if (raw == "7680x2160") return "32:9  -  7680x2160";
+        if (raw == "5120x1440") return "32:9  -  5120x1440 (DQHD)";
+        if (raw == "3840x1080") return "32:9  -  3840x1080";
+        return "Custom - " + raw;
+    }
+
+    private static ComboChoice[] BuildResolutionChoices(string currentRes)
+    {
+        List<ComboChoice> list = new List<ComboChoice>();
+        bool hasCurrent = false;
+        for (int i = 0; i < ResolutionChoices.Length; i++)
+        {
+            string raw = ResolutionChoices[i];
+            if (string.Equals(raw, currentRes, StringComparison.OrdinalIgnoreCase))
+                hasCurrent = true;
+            list.Add(new ComboChoice(raw, FormatResolutionLabel(raw)));
+        }
+        if (!string.IsNullOrEmpty(currentRes) &&
+            !string.Equals(currentRes, "default", StringComparison.OrdinalIgnoreCase) &&
+            !hasCurrent)
+        {
+            list.Add(new ComboChoice(currentRes, FormatResolutionLabel(currentRes)));
+        }
+        return list.ToArray();
+    }
+
+    private static ComboChoice[] BuildHudChoices(string[] choices, bool placement)
+    {
+        ComboChoice[] arr = new ComboChoice[choices.Length];
+        for (int i = 0; i < choices.Length; i++)
+        {
+            string raw = choices[i];
+            string label;
+            if (string.Equals(raw, "default", StringComparison.OrdinalIgnoreCase))
+                label = placement ? "Default (Centered)" : "Default (100%)";
+            else if (placement)
+                label = string.Equals(raw, "screen edges", StringComparison.OrdinalIgnoreCase) ? "Screen Edges" : "Centered";
+            else
+                label = raw;
+            arr[i] = new ComboChoice(raw, label);
+        }
+        return arr;
+    }
+
+    private void ApplyCustomResolutionText(string inputText)
+    {
+        string norm;
+        int w, h;
+        if (!TryNormalizeCustomResolution(inputText, out norm, out w, out h))
+        {
+            MessageBox.Show(
+                "Enter a valid Custom WxH resolution (for example 3440x1440 or 2880x1200, at least 640x360).\n" +
+                "Custom dimensions are automatically rounded down to multiples of 8.",
+                "Invalid Custom Resolution",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+            return;
+        }
+        SetF10Value("resolution", norm);
+        SetStatusText(lblPlayFeedback, "Set Custom Resolution to " + norm + " (rounded down to multiple of 8; takes effect on next start).", "OkGreen");
     }
 
     private static void PopulateComboChoices(ComboBox cb, object[] choices, string selectedRaw)
@@ -1818,7 +2035,7 @@ public class SanLauncherWindow : Window
 
         StackPanel colRes = new StackPanel { Margin = new Thickness(0, 0, 12, 0) };
         colRes.Children.Add(MakeSectionLabel("OUTPUT RESOLUTION"));
-        cmbQuickRes = MakeCombo(ResolutionChoices);
+        cmbQuickRes = MakeCombo(BuildResolutionChoices(GetF10Value("resolution")));
         cmbQuickRes.Margin = new Thickness(0, 6, 0, 0);
         cmbQuickRes.SelectionChanged += delegate
         {
@@ -1846,6 +2063,67 @@ public class SanLauncherWindow : Window
         row2.Children.Add(colFsr);
 
         qStack.Children.Add(row2);
+
+        // Quick Controls Row 3: Custom WxH | HUD Placement | HUD Scale
+        Grid row3 = new Grid { Margin = new Thickness(0, 12, 0, 0) };
+        row3.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.15, GridUnitType.Star) });
+        row3.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row3.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.95, GridUnitType.Star) });
+
+        StackPanel colCustomRes = new StackPanel { Margin = new Thickness(0, 0, 12, 0) };
+        colCustomRes.Children.Add(MakeSectionLabel("CUSTOM WxH (MULT. OF 8)"));
+        DockPanel customDock = new DockPanel { Margin = new Thickness(0, 6, 0, 0) };
+        Button btnQuickCustomRes = MakeButton("Set", "BgInput", "FgPrimary", 56, 32, 12, false);
+        btnQuickCustomRes.Margin = new Thickness(6, 0, 0, 0);
+        DockPanel.SetDock(btnQuickCustomRes, Dock.Right);
+        customDock.Children.Add(btnQuickCustomRes);
+        txtQuickCustomRes = new TextBox
+        {
+            Height = 32,
+            Padding = new Thickness(8, 5, 8, 5),
+            FontSize = 12.5,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            ToolTip = "Enter custom WxH (e.g. 3440x1440). Rounded down to multiples of 8."
+        };
+        txtQuickCustomRes.SetResourceReference(Control.BackgroundProperty, "BgInput");
+        txtQuickCustomRes.SetResourceReference(Control.ForegroundProperty, "FgPrimary");
+        txtQuickCustomRes.SetResourceReference(Control.BorderBrushProperty, "BorderSub");
+        customDock.Children.Add(txtQuickCustomRes);
+        btnQuickCustomRes.Click += delegate { ApplyCustomResolutionText(txtQuickCustomRes.Text); };
+        txtQuickCustomRes.KeyDown += delegate(object s, KeyEventArgs e)
+        {
+            if (e.Key == Key.Enter) ApplyCustomResolutionText(txtQuickCustomRes.Text);
+        };
+        colCustomRes.Children.Add(customDock);
+        row3.Children.Add(colCustomRes);
+
+        StackPanel colHudPlace = new StackPanel { Margin = new Thickness(0, 0, 12, 0) };
+        colHudPlace.Children.Add(MakeSectionLabel("HUD PLACEMENT (LIVE)"));
+        cmbQuickHudPlacement = MakeCombo(BuildHudChoices(HudPlacementChoices, true));
+        cmbQuickHudPlacement.Margin = new Thickness(0, 6, 0, 0);
+        cmbQuickHudPlacement.SelectionChanged += delegate
+        {
+            if (suppressSync || cmbQuickHudPlacement.SelectedItem == null) return;
+            SetF10Value("hud_placement", GetComboRawValue(cmbQuickHudPlacement));
+        };
+        colHudPlace.Children.Add(cmbQuickHudPlacement);
+        Grid.SetColumn(colHudPlace, 1);
+        row3.Children.Add(colHudPlace);
+
+        StackPanel colHudScale = new StackPanel();
+        colHudScale.Children.Add(MakeSectionLabel("HUD SCALE (50%-150%)"));
+        cmbQuickHudScale = MakeCombo(BuildHudChoices(HudScaleChoices, false));
+        cmbQuickHudScale.Margin = new Thickness(0, 6, 0, 0);
+        cmbQuickHudScale.SelectionChanged += delegate
+        {
+            if (suppressSync || cmbQuickHudScale.SelectedItem == null) return;
+            SetF10Value("hud_scale", GetComboRawValue(cmbQuickHudScale));
+        };
+        colHudScale.Children.Add(cmbQuickHudScale);
+        Grid.SetColumn(colHudScale, 2);
+        row3.Children.Add(colHudScale);
+
+        qStack.Children.Add(row3);
         sp.Children.Add(MakeCard(qStack));
 
         // Active Profile Summary Card
@@ -2401,6 +2679,7 @@ public class SanLauncherWindow : Window
             pnlSettingsContent.Children.Clear();
             f10Combos.Clear();
             chkWeatherFix = null;
+            txtSettingsCustomRes = null;
 
             if (searching || category == "Launcher & Warmup")
             {
@@ -2519,7 +2798,17 @@ public class SanLauncherWindow : Window
                     continue;
                 }
 
-                object[] rowChoices = (opt.Key == "upscaler_mode") ? (object[])BuildFsrQualityChoices() : (object[])opt.Choices;
+                object[] rowChoices;
+                if (opt.Key == "upscaler_mode")
+                    rowChoices = (object[])BuildFsrQualityChoices();
+                else if (opt.Key == "resolution")
+                    rowChoices = (object[])BuildResolutionChoices(current);
+                else if (opt.Key == "hud_placement")
+                    rowChoices = (object[])BuildHudChoices(HudPlacementChoices, true);
+                else if (opt.Key == "hud_scale")
+                    rowChoices = (object[])BuildHudChoices(HudScaleChoices, false);
+                else
+                    rowChoices = (object[])opt.Choices;
                 ComboBox cb;
                 UIElement row = MakeComboRow(displayLabel, rowChoices, current, delegate(string v) { SetF10Value(opt.Key, v); }, out cb);
                 if (opt.Key == "frame_generation" || opt.Key == "frame_generator")
@@ -2529,6 +2818,45 @@ public class SanLauncherWindow : Window
                 f10Combos[opt.Key] = cb;
                 f10Card.Children.Add(row);
                 f10Count++;
+
+                if (opt.Key == "resolution")
+                {
+                    DockPanel customRow = new DockPanel { Margin = new Thickness(0, 6, 0, 8) };
+                    TextBlock customLbl = new TextBlock
+                    {
+                        Text = "Custom Resolution (WxH, rounded down to mult. of 8)",
+                        FontSize = 12.5,
+                        VerticalAlignment = VerticalAlignment.Center
+                    };
+                    customLbl.SetResourceReference(TextBlock.ForegroundProperty, "FgSecondary");
+                    customRow.Children.Add(customLbl);
+
+                    StackPanel customRight = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+                    DockPanel.SetDock(customRight, Dock.Right);
+                    txtSettingsCustomRes = new TextBox
+                    {
+                        Width = 148,
+                        Height = 30,
+                        Padding = new Thickness(8, 4, 8, 4),
+                        FontSize = 12.5,
+                        VerticalContentAlignment = VerticalAlignment.Center,
+                        Text = (string.Equals(current, "default", StringComparison.OrdinalIgnoreCase) ? "" : current)
+                    };
+                    txtSettingsCustomRes.SetResourceReference(Control.BackgroundProperty, "BgInput");
+                    txtSettingsCustomRes.SetResourceReference(Control.ForegroundProperty, "FgPrimary");
+                    txtSettingsCustomRes.SetResourceReference(Control.BorderBrushProperty, "BorderSub");
+                    Button btnSetCustom = MakeButton("Apply", "BgInput", "FgPrimary", 72, 30, 12, false);
+                    btnSetCustom.Margin = new Thickness(8, 0, 0, 0);
+                    btnSetCustom.Click += delegate { ApplyCustomResolutionText(txtSettingsCustomRes.Text); };
+                    txtSettingsCustomRes.KeyDown += delegate(object s, KeyEventArgs e)
+                    {
+                        if (e.Key == Key.Enter) ApplyCustomResolutionText(txtSettingsCustomRes.Text);
+                    };
+                    customRight.Children.Add(txtSettingsCustomRes);
+                    customRight.Children.Add(btnSetCustom);
+                    customRow.Children.Insert(0, customRight);
+                    f10Card.Children.Add(customRow);
+                }
             }
             if (f10Count > 0)
             {
@@ -2608,7 +2936,15 @@ public class SanLauncherWindow : Window
                 playRtBtns[i].SetResourceReference(Button.BorderBrushProperty, active ? "Accent" : "BorderSub");
             }
 
-            SelectComboValue(cmbQuickRes, GetF10Value("resolution"));
+            string curResolution = GetF10Value("resolution");
+            PopulateComboChoices(cmbQuickRes, BuildResolutionChoices(curResolution), curResolution);
+            SelectComboValue(cmbQuickHudPlacement, GetF10Value("hud_placement"));
+            SelectComboValue(cmbQuickHudScale, GetF10Value("hud_scale"));
+            string customFieldText = string.Equals(curResolution, "default", StringComparison.OrdinalIgnoreCase) ? "" : curResolution;
+            if (txtQuickCustomRes != null && !txtQuickCustomRes.IsKeyboardFocusWithin)
+                txtQuickCustomRes.Text = customFieldText;
+            if (txtSettingsCustomRes != null && !txtSettingsCustomRes.IsKeyboardFocusWithin)
+                txtSettingsCustomRes.Text = customFieldText;
             RefreshDynamicFsrCombos();
             SelectComboValue(cmbQuickFps, fpsCap);
             SelectComboValue(cmbSetupThreads, preloadThreads);
@@ -2620,7 +2956,9 @@ public class SanLauncherWindow : Window
 
             foreach (KeyValuePair<string, ComboBox> kv in f10Combos)
             {
-                if (kv.Key != "upscaler_mode")
+                if (kv.Key == "resolution")
+                    PopulateComboChoices(kv.Value, BuildResolutionChoices(curResolution), curResolution);
+                else if (kv.Key != "upscaler_mode")
                     SelectComboValue(kv.Value, GetF10Value(kv.Key));
             }
             if (chkWeatherFix != null)
@@ -3605,6 +3943,7 @@ public class SanLauncherWindow : Window
         psi.EnvironmentVariables["LARP_EVEN_PACING"] = evenPacing ? "1" : "0";
         psi.EnvironmentVariables["LARP_DISPLAY_MODE"] = "windowed";
         psi.EnvironmentVariables["LARP_HW_RT"] = hwRt ? "1" : "0";
+        ApplyAmdGpuGuardrails(psi);
         if (string.IsNullOrEmpty(selectedAdapter) || string.Equals(selectedAdapter, "Auto", StringComparison.OrdinalIgnoreCase))
             psi.EnvironmentVariables.Remove("LARP_ADAPTER");
         else
@@ -4046,6 +4385,7 @@ public class SanLauncherWindow : Window
         else
             psi.EnvironmentVariables["LARP_ADAPTER"] = selectedAdapter;
         psi.EnvironmentVariables["LARP_DISPLAY_MODE"] = displayMode;
+        ApplyAmdGpuGuardrails(psi);
         psi.EnvironmentVariables["LARP_PROMPTS"] = promptStyle;
         psi.EnvironmentVariables["LARP_CONTROLS"] = controlsMode;
         psi.EnvironmentVariables["LARP_HDR"] = hdrEnabled ? "1" : "0";
@@ -5233,6 +5573,34 @@ public class SanLauncherWindow : Window
                 return opt.Choices[i];
         }
 
+        if (opt.Key == "resolution")
+        {
+            string normRes;
+            int rw, rh;
+            if (TryNormalizeCustomResolution(rawVal, out normRes, out rw, out rh))
+                return normRes;
+        }
+        if (opt.Key == "hud_placement")
+        {
+            if (rawVal == "0") return "centered";
+            if (rawVal == "1" || string.Equals(rawVal, "screen_edges", StringComparison.OrdinalIgnoreCase)) return "screen edges";
+        }
+        if (opt.Key == "hud_scale")
+        {
+            string t = rawVal.Trim();
+            if (t.EndsWith("%", StringComparison.Ordinal))
+                t = t.Substring(0, t.Length - 1).Trim();
+            double parsedScale;
+            if (double.TryParse(t, NumberStyles.Float, CultureInfo.InvariantCulture, out parsedScale))
+            {
+                if (parsedScale <= 5.0) parsedScale *= 100.0;
+                if (Math.Abs(parsedScale - 50.0) < 0.5) return "50%";
+                if (Math.Abs(parsedScale - 75.0) < 0.5) return "75%";
+                if (Math.Abs(parsedScale - 100.0) < 0.5) return "100%";
+                if (Math.Abs(parsedScale - 125.0) < 0.5) return "125%";
+                if (Math.Abs(parsedScale - 150.0) < 0.5) return "150%";
+            }
+        }
         if (opt.Choices == OffOn || HasChoices(opt.Choices, "off", "on"))
         {
             if (rawVal == "0") return "off";

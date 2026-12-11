@@ -676,6 +676,71 @@ fn picture_timed(
 
 pub(crate) use copy::{record, record_timed};
 
+/// `picture` made `fx` as wide and `fy` as high, each pixel the mean of what it covers:
+/// on ultrawide / non-16:9 monitors where the window stretches a mismatched swapchain or
+/// overlays are drawn onto native aspect buffers, rescaling preserves unstretched text & graphs.
+fn squeeze(picture: Picture, fx: f32, fy: f32) -> Picture {
+    let (w, h) = (picture.width as usize, picture.height as usize);
+    let nw = ((w as f32 * fx).round() as usize).clamp(1, w.max(1));
+    let nh = ((h as f32 * fy).round() as usize).clamp(1, h.max(1));
+    if nw == w && nh == h {
+        return picture;
+    }
+    fn weights(from: usize, to: usize) -> Vec<Vec<(usize, f32)>> {
+        let step = from as f32 / to as f32;
+        (0..to)
+            .map(|i| {
+                let (a, b) = (i as f32 * step, (i + 1) as f32 * step);
+                (a.floor() as usize..(b.ceil() as usize).min(from))
+                    .map(|j| (j, ((j + 1) as f32).min(b) - (j as f32).max(a)))
+                    .filter(|&(_, wt)| wt > 0.0)
+                    .map(|(j, wt)| (j, wt / step))
+                    .collect()
+            })
+            .collect()
+    }
+    let (wx, wy) = (weights(w, nw), weights(h, nh));
+    let mut across = vec![[0f32; 3]; nw * h];
+    for y in 0..h {
+        for (x, taps) in wx.iter().enumerate() {
+            let mut sum = [0f32; 3];
+            for &(j, wt) in taps {
+                let p = picture.pixels[y * w + j];
+                for n in 0..3 {
+                    sum[n] += f32::from(p[n]) * wt;
+                }
+            }
+            across[y * nw + x] = sum;
+        }
+    }
+    let mut pixels = vec![[0u8; 3]; nw * nh];
+    for (y, taps) in wy.iter().enumerate() {
+        for x in 0..nw {
+            let mut sum = [0f32; 3];
+            for &(j, wt) in taps {
+                let p = across[j * nw + x];
+                for n in 0..3 {
+                    sum[n] += p[n] * wt;
+                }
+            }
+            pixels[y * nw + x] = sum.map(|v| v.round().clamp(0.0, 255.0) as u8);
+        }
+    }
+    Picture { width: nw as u32, height: nh as u32, pixels }
+}
+
+/// How much narrower (or shorter) an overlay panel is drawn on an output `width` x `height`,
+/// in 4096ths: `(4096, 4096)` when no squeeze is needed.
+fn squeeze_of(width: u32, height: u32) -> (u32, u32) {
+    match crate::planes::aspect_viewport([width, height]) {
+        Some(vp) if width > 0 && height > 0 => (
+            ((vp.Width / width as f32) * 4096.0).round().clamp(256.0, 4096.0) as u32,
+            ((vp.Height / height as f32) * 4096.0).round().clamp(256.0, 4096.0) as u32,
+        ),
+        _ => (4096, 4096),
+    }
+}
+
 /// The copy of the drawn panel into the back buffer (D3D12).
 mod copy {
     use std::sync::{Arc, Mutex};
@@ -687,6 +752,7 @@ mod copy {
 
     use super::{
         Look, PLACES, Panel, Place, SLOTS, Texel, encode_to_vec, picture_timed, report_slow_overlay, scale, size,
+        squeeze, squeeze_of,
     };
 
     const UPLOAD_RING: usize = 4;
@@ -710,7 +776,7 @@ mod copy {
     /// textures of the back buffer's format, a cached CPU staging buffer, and
     /// the number of the panel currently encoded.
     struct Drawn {
-        output: (u32, u32, i32),
+        output: (u32, u32, i32, (u32, u32)),
         ring: Vec<UploadSlot>,
         active: Option<(usize, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
         fallback: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
@@ -896,7 +962,8 @@ mod copy {
     ) -> Option<(ID3D12Resource, Option<(Arc<AtomicU64>, u64)>)> {
         let lock_start = Instant::now();
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
-        let output = (width, height, format.0);
+        let sq = squeeze_of(width, height);
+        let output = (width, height, format.0, sq);
         let d = drawn.get_or_insert_with(|| Drawn {
             output,
             ring: Vec::new(),
@@ -934,6 +1001,9 @@ mod copy {
             // gather and paint don't double-count!
             *gather_ns = gather_ns.saturating_sub(pic_paint_ns);
             let _ = pic_gather_ns;
+
+            let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
+            let picture = squeeze(picture, fx, fy);
 
             let encode_start = Instant::now();
             let pitch = (picture.width as u64 * texel.bytes() as u64)

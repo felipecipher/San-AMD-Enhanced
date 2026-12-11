@@ -68,6 +68,23 @@ pub(crate) fn driver_too_old(generation: Option<AmdGen>, byte_offset_views: bool
     matches!(generation, Some(AmdGen::Rdna3 | AmdGen::Rdna4)) && !byte_offset_views
 }
 
+/// Host GPU vendor & generation captured once the D3D12 host device is created.
+static HOST_GEN: std::sync::OnceLock<(bool, Option<AmdGen>)> = std::sync::OnceLock::new();
+
+pub(crate) fn set_host_generation(is_amd: bool, generation: Option<AmdGen>) {
+    let _ = HOST_GEN.set((is_amd, generation));
+}
+
+pub(crate) fn non_rdna4_amd(is_amd: bool, generation: Option<AmdGen>) -> bool {
+    is_amd && !matches!(generation, Some(AmdGen::Rdna4))
+}
+
+/// True when the host GPU is an AMD adapter that is not RDNA 4 (RX 9000 series),
+/// i.e. RDNA 1/2/3 or integrated/unknown AMD GPUs that must avoid RDNA 4 / FSR 4 paths.
+pub(crate) fn is_non_rdna4_amd() -> bool {
+    HOST_GEN.get().is_some_and(|&(is_amd, generation)| non_rdna4_amd(is_amd, generation))
+}
+
 /// The user-mode driver version `IDXGIAdapter::CheckInterfaceSupport` gives, as Windows writes
 /// it (32.0.32029.2010).
 pub(crate) fn driver_version(umd: i64) -> String {
@@ -131,5 +148,15 @@ mod tests {
         assert_eq!(driver_version(v(32, 0, 32029, 2010)), "32.0.32029.2010");
         assert_eq!(driver_version(v(32, 0, 23033, 1002)), "32.0.23033.1002");
         assert_eq!(driver_version(v(32, 0, 21045, 29003)), "32.0.21045.29003");
+    }
+
+    #[test]
+    fn non_rdna4_amd_guardrail_matches_rx6000_rx7000_only() {
+        assert!(!non_rdna4_amd(false, None));
+        assert!(!non_rdna4_amd(true, Some(AmdGen::Rdna4)));
+        assert!(non_rdna4_amd(true, Some(AmdGen::Rdna3)));
+        assert!(non_rdna4_amd(true, Some(AmdGen::Rdna2)));
+        assert!(non_rdna4_amd(true, Some(AmdGen::Rdna1)));
+        assert!(non_rdna4_amd(true, None));
     }
 }

@@ -88,6 +88,7 @@ pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;
+mod output_mode;
 pub mod overlay;
 pub mod pipeline;
 mod primitive;
@@ -136,6 +137,12 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{alt_enter, ask_borderless, borderless_status, on_every_report, on_failure, on_frame_thread, on_report};
+pub use hud_layout::{
+    ask_placement as ask_hud_placement, ask_scale as ask_hud_scale, enable_live as enable_hud_live,
+    selected_edges as hud_selected_edges, selected_virtual_size as hud_selected_virtual_size,
+    set_active_virtual_size as set_hud_active_virtual_size, virtual_hud,
+};
+pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
@@ -203,3 +210,5 @@ pub use watch::{
     title_memory_remapping,
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
+
+pub mod hud_layout;
