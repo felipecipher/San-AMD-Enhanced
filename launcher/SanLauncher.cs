@@ -3195,7 +3195,7 @@ public class SanLauncherWindow : Window
         f10Values["upscaler_mode"] = "quality";
         f10Values["taa"] = "0";
         f10Values["vrs_enabled"] = "on";
-        f10Values["lod_scale"] = "1.5";
+        f10Values["lod_scale"] = "1";
         f10Values["frame_generation"] = "off";
         f10Values["antilag2"] = "off";
 
