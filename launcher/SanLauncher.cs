@@ -205,7 +205,7 @@ public class SanLauncherWindow : Window
     private bool skipEmpty = true;
     private bool dynamicVram = false;
     private bool perfOverlay = false;
-    private bool dredEnabled = false;
+    private bool dredEnabled = true;
     private bool disableWatchdog = false;
     private bool silentAdvisor = false;
     private bool autoCheckUpdates = true;
@@ -4018,6 +4018,8 @@ public class SanLauncherWindow : Window
         psi.EnvironmentVariables["LARP_EVEN_PACING"] = evenPacing ? "1" : "0";
         psi.EnvironmentVariables["LARP_DISPLAY_MODE"] = "windowed";
         psi.EnvironmentVariables["LARP_HW_RT"] = hwRt ? "1" : "0";
+        if (dredEnabled) psi.EnvironmentVariables["LARP_D3D12_DRED"] = "1";
+        else psi.EnvironmentVariables.Remove("LARP_D3D12_DRED");
         ApplyAmdGpuGuardrails(psi);
         if (string.IsNullOrEmpty(selectedAdapter) || string.Equals(selectedAdapter, "Auto", StringComparison.OrdinalIgnoreCase))
             psi.EnvironmentVariables.Remove("LARP_ADAPTER");
@@ -5912,7 +5914,7 @@ public class SanLauncherWindow : Window
                 else if (k == "skip_empty") skipEmpty = (v == "1");
                 else if (k == "dynamic_vram") dynamicVram = (v == "1");
                 else if (k == "perf_overlay") perfOverlay = (v == "1");
-                else if (k == "dred") dredEnabled = (v == "1");
+                else if (k == "dred") dredEnabled = (v != "0");
                 else if (k == "disable_watchdog") disableWatchdog = (v == "1");
                 else if (k == "silent_advisor") silentAdvisor = (v == "1");
                 else if (k == "auto_check_updates") autoCheckUpdates = (v != "0");
