@@ -219,6 +219,13 @@ fn folder() -> Result<PathBuf, String> {
     })
 }
 
+/// `LARP_SHADER_REPLACE=0` (or `off`): no replacement is read.
+pub(crate) fn switched_off() -> bool {
+    std::env::var("LARP_SHADER_REPLACE").is_ok_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
 fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
