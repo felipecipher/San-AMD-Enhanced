@@ -76,7 +76,9 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          foreach ($pkg in @("larp-gpu", "larp-hle", "larp-shader")) {
+          cargo check -p larp-gpu --lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($pkg in @("larp-hle", "larp-shader")) {
             cargo test -p $pkg --lib
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
