@@ -23,6 +23,11 @@ using System.Windows.Shapes;
 using System.Windows.Threading;
 using Microsoft.Win32;
 
+[assembly: System.Reflection.AssemblyTitle("San AMD-Enhanced Launcher")]
+[assembly: System.Reflection.AssemblyProduct("San AMD-Enhanced")]
+[assembly: System.Reflection.AssemblyVersion("1.1.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.1.0.0")]
+
 public sealed class F10Option
 {
     public readonly string Section;
@@ -181,9 +186,11 @@ public class SanLauncherWindow : Window
     private string detectedReBarState = "tip"; // "on", "off", "tip"
 
     // Theme & lifecycle state
+    private string themeMode = "System"; // "System", "Dark", "Light"
     private bool darkMode = true;
     private bool windowClosing = false;
     private Button btnThemeToggle;
+    private UserPreferenceChangedEventHandler sysPrefHandler;
 
     // Launcher config state
     private string gameDir = "";
@@ -203,7 +210,7 @@ public class SanLauncherWindow : Window
     private bool asyncCompile = true;
     private bool holdAll = true;
     private bool skipEmpty = true;
-    private bool dynamicVram = false;
+    private string dynamicVram = "Auto"; // "Auto", "On", "Off"
     private bool perfOverlay = false;
     private bool dredEnabled = true;
     private bool disableWatchdog = false;
@@ -278,14 +285,15 @@ public class SanLauncherWindow : Window
     private string activeTab = "Play";
 
     // Play page controls
-    private TextBlock lblPlayGpuName;
+    private Button btnPlayPrimary;
     private TextBlock lblPlaySummary;
     private TextBlock lblPlayReBar;
     private TextBlock lblPlayGameStatus;
     private TextBlock lblPlayCache;
     private TextBlock lblPlayFeedback;
-    private TextBlock lblPlayFsrBadge;
-    private Border pillPlayFsrBadge;
+    private WrapPanel pnlPlayStatusPills;
+    private Border cardPlayUpdateBanner;
+    private TextBlock lblPlayUpdateBannerText;
     private readonly List<Button> playConsoleBtns = new List<Button>();
     private readonly List<Button> playRtBtns = new List<Button>();
     private ComboBox cmbQuickRes;
@@ -337,7 +345,10 @@ public class SanLauncherWindow : Window
     private StackPanel pnlSettingsContent;
     private TextBox txtSettingsSearch;
     private CheckBox chkWeatherFix;
-    private string activeSettingsGroup = "Launcher & Warmup";
+    private CheckBox chkSettingsSkipIntro;
+    private ComboBox cmbSettingsTheme;
+    private bool advancedExpanderOpen = false;
+    private string activeSettingsGroup = "General";
 
     // Choice tables matching crates/larp-game/src/settings.rs (strictly AMD / non-NVIDIA)
     private static readonly string[] Qual4 = new string[] { "default", "low", "medium", "high", "ultra" };
@@ -515,12 +526,12 @@ public class SanLauncherWindow : Window
 
         Title = "San AMD-Enhanced Launcher";
         LoadEmbeddedWindowIcon();
-        Width = 990;
-        Height = 670;
-        MinWidth = 910;
-        MinHeight = 590;
+        Width = 1020;
+        Height = 690;
+        MinWidth = 920;
+        MinHeight = 600;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
-        FontFamily = new FontFamily("Segoe UI");
+        FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI");
         UseLayoutRounding = true;
         SnapsToDevicePixels = true;
 
@@ -531,14 +542,26 @@ public class SanLauncherWindow : Window
         SourceInitialized += delegate { ApplyTitleBarTheme(); };
         Activated += delegate { ReloadSettingsIniIfChanged(); };
         Closing += delegate { windowClosing = true; StopWarmupIfRunning(); };
+        Closed += delegate
+        {
+            try
+            {
+                if (sysPrefHandler != null)
+                    SystemEvents.UserPreferenceChanged -= sysPrefHandler;
+            }
+            catch { }
+        };
+
+        sysPrefHandler = new UserPreferenceChangedEventHandler(OnSystemUserPreferenceChanged);
+        try { SystemEvents.UserPreferenceChanged += sysPrefHandler; } catch { }
 
         Grid root = new Grid();
-        root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(216) });
+        root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(224) });
         root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
         root.Children.Add(BuildSidebar());
 
-        pageHost = new ContentControl { Margin = new Thickness(26, 22, 26, 22) };
+        pageHost = new ContentControl { Margin = new Thickness(0) };
         Grid.SetColumn(pageHost, 1);
         root.Children.Add(pageHost);
 
@@ -1176,6 +1199,49 @@ public class SanLauncherWindow : Window
         return IsAmdGpu() && !IsRdna4Gpu();
     }
 
+    private bool IsIntelGpu()
+    {
+        if (detectedVendorId == 0x8086)
+            return true;
+        if (detectedVendorId == 0 && !string.IsNullOrEmpty(detectedGpuName) &&
+            (detectedGpuName.IndexOf("Intel", StringComparison.OrdinalIgnoreCase) >= 0 ||
+             detectedGpuName.IndexOf("Arc", StringComparison.OrdinalIgnoreCase) >= 0))
+            return true;
+        return false;
+    }
+
+    private bool IsNvidiaGpu()
+    {
+        if (detectedVendorId == 0x10DE)
+            return true;
+        if (detectedVendorId == 0 && !string.IsNullOrEmpty(detectedGpuName) &&
+            (detectedGpuName.IndexOf("NVIDIA", StringComparison.OrdinalIgnoreCase) >= 0 ||
+             detectedGpuName.IndexOf("GeForce", StringComparison.OrdinalIgnoreCase) >= 0 ||
+             detectedGpuName.IndexOf("RTX", StringComparison.OrdinalIgnoreCase) >= 0 ||
+             detectedGpuName.IndexOf("GTX", StringComparison.OrdinalIgnoreCase) >= 0))
+            return true;
+        return false;
+    }
+
+    private string GetGpuArchitectureTag()
+    {
+        if (IsRdna4Gpu()) return "RDNA 4";
+        if (IsRdna3Gpu()) return "RDNA 3";
+        if (IsRdna2Gpu()) return "RDNA 2";
+        if (IsAmdGpu()) return "AMD Radeon";
+        if (IsIntelGpu()) return "Intel Arc";
+        if (IsNvidiaGpu()) return "NVIDIA";
+        return "DirectX 12";
+    }
+
+    private string GetShortGpuDisplayName()
+    {
+        string name = string.IsNullOrEmpty(detectedGpuName) ? "DirectX 12 GPU" : detectedGpuName;
+        name = name.Replace("AMD Radeon ", "").Replace("AMD Radeon(TM) ", "").Replace("NVIDIA GeForce ", "").Replace("Intel(R) ", "").Trim();
+        if (string.IsNullOrEmpty(name)) name = detectedGpuName;
+        return name + " \u2022 " + GetGpuArchitectureTag();
+    }
+
     private void ApplyAmdGpuGuardrails(ProcessStartInfo psi)
     {
         if (psi == null) return;
@@ -1199,6 +1265,15 @@ public class SanLauncherWindow : Window
         {
             psi.EnvironmentVariables.Remove("LARP_HEAP_FIRST_LANE");
             psi.EnvironmentVariables.Remove("LARP_COMPILER_GUARD");
+        }
+
+        if (IsIntelGpu())
+        {
+            psi.EnvironmentVariables["LARP_NATIVE_WAVE32"] = "0";
+        }
+        else
+        {
+            psi.EnvironmentVariables.Remove("LARP_NATIVE_WAVE32");
         }
     }
 
@@ -1701,63 +1776,180 @@ public class SanLauncherWindow : Window
         SelectComboValue(cb, selectedRaw);
     }
 
-    // ==================== THEME ENGINE (DARK + LIGHT) ====================
+    // ==================== THEME ENGINE (SYSTEM / DARK / LIGHT) ====================
+    private static bool DetectWindowsDarkMode()
+    {
+        try
+        {
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"))
+            {
+                if (key != null)
+                {
+                    object val = key.GetValue("AppsUseLightTheme");
+                    if (val is int)
+                        return ((int)val) == 0;
+                }
+            }
+        }
+        catch { }
+        return true;
+    }
+
+    private static bool IsWindows11OrLater()
+    {
+        try
+        {
+            using (RegistryKey key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion"))
+            {
+                if (key != null)
+                {
+                    object raw = key.GetValue("CurrentBuildNumber") ?? key.GetValue("CurrentBuild");
+                    int build;
+                    if (raw != null && int.TryParse(raw.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out build))
+                        return build >= 22000;
+                }
+            }
+        }
+        catch { }
+        try
+        {
+            return Environment.OSVersion.Version.Build >= 22000;
+        }
+        catch { }
+        return false;
+    }
+
+    private bool IsEffectiveDarkMode()
+    {
+        if (string.Equals(themeMode, "Dark", StringComparison.OrdinalIgnoreCase)) return true;
+        if (string.Equals(themeMode, "Light", StringComparison.OrdinalIgnoreCase)) return false;
+        return DetectWindowsDarkMode();
+    }
+
+    private string GetThemeButtonLabel()
+    {
+        if (string.Equals(themeMode, "System", StringComparison.OrdinalIgnoreCase))
+            return "Theme: System (" + (darkMode ? "Dark" : "Light") + ")";
+        if (string.Equals(themeMode, "Dark", StringComparison.OrdinalIgnoreCase))
+            return "Theme: Dark";
+        return "Theme: Light";
+    }
+
+    private void SetThemeMode(string newMode)
+    {
+        if (string.Equals(newMode, "Dark", StringComparison.OrdinalIgnoreCase)) themeMode = "Dark";
+        else if (string.Equals(newMode, "Light", StringComparison.OrdinalIgnoreCase)) themeMode = "Light";
+        else themeMode = "System";
+
+        ApplyThemeResources();
+        SaveLauncherConfig();
+        RefreshAll();
+    }
+
+    private void CycleThemeMode()
+    {
+        if (string.Equals(themeMode, "System", StringComparison.OrdinalIgnoreCase)) SetThemeMode("Dark");
+        else if (string.Equals(themeMode, "Dark", StringComparison.OrdinalIgnoreCase)) SetThemeMode("Light");
+        else SetThemeMode("System");
+    }
+
+    private void OnSystemUserPreferenceChanged(object sender, UserPreferenceChangedEventArgs e)
+    {
+        if (windowClosing) return;
+        if (!string.Equals(themeMode, "System", StringComparison.OrdinalIgnoreCase)) return;
+        if (e.Category == UserPreferenceCategory.General || e.Category == UserPreferenceCategory.Color)
+        {
+            try
+            {
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (!windowClosing)
+                    {
+                        ApplyThemeResources();
+                        RefreshAll();
+                    }
+                }));
+            }
+            catch { }
+        }
+    }
+
     private void ApplyThemeResources()
     {
+        darkMode = IsEffectiveDarkMode();
+
         if (darkMode)
         {
-            SetRes("BgApp", "#0D1117");
-            SetRes("BgSidebar", "#131924");
-            SetRes("BgCard", "#1A2232");
-            SetRes("BgInput", "#101622");
-            SetRes("BgHover", "#242F44");
-            SetRes("BgPressed", "#2D3A52");
-            SetRes("BorderSub", "#29354D");
-            SetRes("BorderStrong", "#3B4B6B");
-            SetRes("FgPrimary", "#F1F5F9");
-            SetRes("FgMuted", "#94A3B8");
-            SetRes("Accent", "#E11D48");
-            SetRes("AccentHov", "#F43F5E");
+            // Dark Mode: Obsidian Studio
+            SetRes("BgApp", "#0D1016");
+            SetRes("BgSidebar", "#12161F");
+            SetRes("BgCard", "#171C26");
+            SetRes("BgInput", "#10141D");
+            SetRes("BgHover", "#1F2633");
+            SetRes("BgPressed", "#283142");
+            SetRes("BgPill", "#1B212E");
+            SetRes("BgTooltip", "#1C2230");
+            SetRes("BorderSub", "#262E3D");
+            SetRes("BorderStrong", "#364156");
+            SetRes("Divider", "#222938");
+            SetRes("FgPrimary", "#F3F5F8");
+            SetRes("FgSecondary", "#98A2B3");
+            SetRes("FgMuted", "#98A2B3");
+            SetRes("Accent", "#E5484D");
+            SetRes("AccentHov", "#F05A5F");
             SetRes("AccentFg", "#FFFFFF");
-            SetRes("SwitchTrackOff", "#1E293B");
-            SetRes("SwitchTrackBorderOff", "#3B4B6B");
-            SetRes("SwitchKnob", "#E2E8F0");
-            SetRes("ScrollTrack", "#101622");
-            SetRes("ScrollThumb", "#334155");
-            SetRes("ScrollThumbHover", "#475569");
-            SetRes("OkGreen", "#22C55E");
-            SetRes("WarnAmber", "#F59E0B");
-            SetRes("ErrRed", "#EF4444");
+            SetRes("AccentSoft", "#2B181C");
+            SetRes("SwitchTrackOff", "#252D3D");
+            SetRes("SwitchTrackBorderOff", "#39455B");
+            SetRes("SwitchKnob", "#FFFFFF");
+            SetRes("ScrollTrack", "#0F131B");
+            SetRes("ScrollThumb", "#2E3748");
+            SetRes("ScrollThumbHover", "#435068");
+            SetRes("OkGreen", "#3DD68C");
+            SetRes("OkSoft", "#132A20");
+            SetRes("WarnAmber", "#F5B942");
+            SetRes("WarnSoft", "#2B2313");
+            SetRes("ErrRed", "#FF6B6B");
+            SetRes("ErrSoft", "#2E1619");
         }
         else
         {
-            SetRes("BgApp", "#F3F6FA");
-            SetRes("BgSidebar", "#FFFFFF");
+            // Light Mode: Alabaster Studio
+            SetRes("BgApp", "#F4F6F9");
+            SetRes("BgSidebar", "#EBEEF3");
             SetRes("BgCard", "#FFFFFF");
-            SetRes("BgInput", "#EEF2F7");
-            SetRes("BgHover", "#E2E8F0");
-            SetRes("BgPressed", "#CBD5E1");
-            SetRes("BorderSub", "#D5DEE9");
-            SetRes("BorderStrong", "#94A3B8");
-            SetRes("FgPrimary", "#0F172A");
-            SetRes("FgMuted", "#475569");
-            SetRes("Accent", "#E11D48");
-            SetRes("AccentHov", "#BE123C");
+            SetRes("BgInput", "#F0F3F8");
+            SetRes("BgHover", "#EEF2F7");
+            SetRes("BgPressed", "#DFE6F0");
+            SetRes("BgPill", "#EEF2F7");
+            SetRes("BgTooltip", "#FFFFFF");
+            SetRes("BorderSub", "#D8DFEA");
+            SetRes("BorderStrong", "#B4C0D2");
+            SetRes("Divider", "#E4E9F1");
+            SetRes("FgPrimary", "#12161F");
+            SetRes("FgSecondary", "#525E70");
+            SetRes("FgMuted", "#525E70");
+            SetRes("Accent", "#C92A2A");
+            SetRes("AccentHov", "#DC3838");
             SetRes("AccentFg", "#FFFFFF");
+            SetRes("AccentSoft", "#FDECEC");
             SetRes("SwitchTrackOff", "#CBD5E1");
             SetRes("SwitchTrackBorderOff", "#94A3B8");
             SetRes("SwitchKnob", "#FFFFFF");
-            SetRes("ScrollTrack", "#E2E8F0");
-            SetRes("ScrollThumb", "#94A3B8");
-            SetRes("ScrollThumbHover", "#64748B");
-            SetRes("OkGreen", "#16A34A");
-            SetRes("WarnAmber", "#D97706");
-            SetRes("ErrRed", "#DC2626");
+            SetRes("ScrollTrack", "#EAEFF5");
+            SetRes("ScrollThumb", "#B7C3D4");
+            SetRes("ScrollThumbHover", "#8B9BB2");
+            SetRes("OkGreen", "#15803D");
+            SetRes("OkSoft", "#E8F7EE");
+            SetRes("WarnAmber", "#B45309");
+            SetRes("WarnSoft", "#FEF5E4");
+            SetRes("ErrRed", "#B91C1C");
+            SetRes("ErrSoft", "#FDECEC");
         }
 
         ApplyTitleBarTheme();
         if (btnThemeToggle != null)
-            btnThemeToggle.Content = darkMode ? "Switch to Light Mode" : "Switch to Dark Mode";
+            btnThemeToggle.Content = GetThemeButtonLabel();
     }
 
     private void SetRes(string key, string hex)
@@ -1778,29 +1970,39 @@ public class SanLauncherWindow : Window
     {
         try
         {
-            string xaml =
+            string sbXaml =
                 "<Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'" +
                 "       xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'" +
                 "       TargetType='{x:Type ScrollBar}'>" +
                 "  <Setter Property='Stylus.IsFlicksEnabled' Value='false'/>" +
-                "  <Setter Property='Background' Value='{DynamicResource ScrollTrack}'/>" +
-                "  <Setter Property='Width' Value='10'/>" +
-                "  <Setter Property='MinWidth' Value='10'/>" +
+                "  <Setter Property='Background' Value='Transparent'/>" +
+                "  <Setter Property='Width' Value='8'/>" +
+                "  <Setter Property='MinWidth' Value='8'/>" +
+                "  <Setter Property='Margin' Value='0,6,3,6'/>" +
                 "  <Setter Property='Template'>" +
                 "    <Setter.Value>" +
                 "      <ControlTemplate TargetType='{x:Type ScrollBar}'>" +
                 "        <Grid Background='{TemplateBinding Background}' SnapsToDevicePixels='true'>" +
                 "          <Track Name='PART_Track' IsDirectionReversed='true'>" +
                 "            <Track.DecreaseRepeatButton>" +
-                "              <RepeatButton Command='ScrollBar.PageUpCommand' Opacity='0' Focusable='false'/>" +
+                "              <RepeatButton Command='ScrollBar.PageUpCommand' Focusable='false' IsTabStop='false'>" +
+                "                <RepeatButton.Template>" +
+                "                  <ControlTemplate TargetType='{x:Type RepeatButton}'>" +
+                "                    <Border Background='Transparent'/>" +
+                "                  </ControlTemplate>" +
+                "                </RepeatButton.Template>" +
+                "              </RepeatButton>" +
                 "            </Track.DecreaseRepeatButton>" +
                 "            <Track.Thumb>" +
                 "              <Thumb>" +
                 "                <Thumb.Template>" +
                 "                  <ControlTemplate TargetType='{x:Type Thumb}'>" +
-                "                    <Border x:Name='Bd' CornerRadius='4' Margin='2' Background='{DynamicResource ScrollThumb}'/>" +
+                "                    <Border x:Name='Bd' Width='6' HorizontalAlignment='Center' CornerRadius='3' Background='{DynamicResource ScrollThumb}'/>" +
                 "                    <ControlTemplate.Triggers>" +
                 "                      <Trigger Property='IsMouseOver' Value='true'>" +
+                "                        <Setter TargetName='Bd' Property='Background' Value='{DynamicResource ScrollThumbHover}'/>" +
+                "                      </Trigger>" +
+                "                      <Trigger Property='IsDragging' Value='true'>" +
                 "                        <Setter TargetName='Bd' Property='Background' Value='{DynamicResource ScrollThumbHover}'/>" +
                 "                      </Trigger>" +
                 "                    </ControlTemplate.Triggers>" +
@@ -1809,7 +2011,13 @@ public class SanLauncherWindow : Window
                 "              </Thumb>" +
                 "            </Track.Thumb>" +
                 "            <Track.IncreaseRepeatButton>" +
-                "              <RepeatButton Command='ScrollBar.PageDownCommand' Opacity='0' Focusable='false'/>" +
+                "              <RepeatButton Command='ScrollBar.PageDownCommand' Focusable='false' IsTabStop='false'>" +
+                "                <RepeatButton.Template>" +
+                "                  <ControlTemplate TargetType='{x:Type RepeatButton}'>" +
+                "                    <Border Background='Transparent'/>" +
+                "                  </ControlTemplate>" +
+                "                </RepeatButton.Template>" +
+                "              </RepeatButton>" +
                 "            </Track.IncreaseRepeatButton>" +
                 "          </Track>" +
                 "        </Grid>" +
@@ -1820,23 +2028,33 @@ public class SanLauncherWindow : Window
                 "    <Trigger Property='Orientation' Value='Horizontal'>" +
                 "      <Setter Property='Width' Value='Auto'/>" +
                 "      <Setter Property='MinWidth' Value='0'/>" +
-                "      <Setter Property='Height' Value='10'/>" +
-                "      <Setter Property='MinHeight' Value='10'/>" +
+                "      <Setter Property='Height' Value='8'/>" +
+                "      <Setter Property='MinHeight' Value='8'/>" +
+                "      <Setter Property='Margin' Value='6,0,6,3'/>" +
                 "      <Setter Property='Template'>" +
                 "        <Setter.Value>" +
                 "          <ControlTemplate TargetType='{x:Type ScrollBar}'>" +
                 "            <Grid Background='{TemplateBinding Background}' SnapsToDevicePixels='true'>" +
                 "              <Track Name='PART_Track' IsDirectionReversed='false'>" +
                 "                <Track.DecreaseRepeatButton>" +
-                "                  <RepeatButton Command='ScrollBar.PageLeftCommand' Opacity='0' Focusable='false'/>" +
+                "                  <RepeatButton Command='ScrollBar.PageLeftCommand' Focusable='false' IsTabStop='false'>" +
+                "                    <RepeatButton.Template>" +
+                "                      <ControlTemplate TargetType='{x:Type RepeatButton}'>" +
+                "                        <Border Background='Transparent'/>" +
+                "                      </ControlTemplate>" +
+                "                    </RepeatButton.Template>" +
+                "                  </RepeatButton>" +
                 "                </Track.DecreaseRepeatButton>" +
                 "                <Track.Thumb>" +
                 "                  <Thumb>" +
                 "                    <Thumb.Template>" +
                 "                      <ControlTemplate TargetType='{x:Type Thumb}'>" +
-                "                        <Border x:Name='Bd' CornerRadius='4' Margin='2' Background='{DynamicResource ScrollThumb}'/>" +
+                "                        <Border x:Name='Bd' Height='6' VerticalAlignment='Center' CornerRadius='3' Background='{DynamicResource ScrollThumb}'/>" +
                 "                        <ControlTemplate.Triggers>" +
                 "                          <Trigger Property='IsMouseOver' Value='true'>" +
+                "                            <Setter TargetName='Bd' Property='Background' Value='{DynamicResource ScrollThumbHover}'/>" +
+                "                          </Trigger>" +
+                "                          <Trigger Property='IsDragging' Value='true'>" +
                 "                            <Setter TargetName='Bd' Property='Background' Value='{DynamicResource ScrollThumbHover}'/>" +
                 "                          </Trigger>" +
                 "                        </ControlTemplate.Triggers>" +
@@ -1845,7 +2063,13 @@ public class SanLauncherWindow : Window
                 "                  </Thumb>" +
                 "                </Track.Thumb>" +
                 "                <Track.IncreaseRepeatButton>" +
-                "                  <RepeatButton Command='ScrollBar.PageRightCommand' Opacity='0' Focusable='false'/>" +
+                "                  <RepeatButton Command='ScrollBar.PageRightCommand' Focusable='false' IsTabStop='false'>" +
+                "                    <RepeatButton.Template>" +
+                "                      <ControlTemplate TargetType='{x:Type RepeatButton}'>" +
+                "                        <Border Background='Transparent'/>" +
+                "                      </ControlTemplate>" +
+                "                    </RepeatButton.Template>" +
+                "                  </RepeatButton>" +
                 "                </Track.IncreaseRepeatButton>" +
                 "              </Track>" +
                 "            </Grid>" +
@@ -1855,23 +2079,117 @@ public class SanLauncherWindow : Window
                 "    </Trigger>" +
                 "  </Style.Triggers>" +
                 "</Style>";
-            Style sbStyle = (Style)System.Windows.Markup.XamlReader.Parse(xaml);
+            Style sbStyle = (Style)System.Windows.Markup.XamlReader.Parse(sbXaml);
             Resources[typeof(ScrollBar)] = sbStyle;
             if (Application.Current != null)
                 Application.Current.Resources[typeof(ScrollBar)] = sbStyle;
+        }
+        catch { }
+
+        try
+        {
+            string ttXaml =
+                "<Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'" +
+                "       xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'" +
+                "       TargetType='{x:Type ToolTip}'>" +
+                "  <Setter Property='Background' Value='{DynamicResource BgTooltip}'/>" +
+                "  <Setter Property='Foreground' Value='{DynamicResource FgPrimary}'/>" +
+                "  <Setter Property='BorderBrush' Value='{DynamicResource BorderStrong}'/>" +
+                "  <Setter Property='BorderThickness' Value='1'/>" +
+                "  <Setter Property='Padding' Value='10,7,10,7'/>" +
+                "  <Setter Property='FontSize' Value='12'/>" +
+                "  <Setter Property='Template'>" +
+                "    <Setter.Value>" +
+                "      <ControlTemplate TargetType='{x:Type ToolTip}'>" +
+                "        <Border Background='{TemplateBinding Background}'" +
+                "                BorderBrush='{TemplateBinding BorderBrush}'" +
+                "                BorderThickness='{TemplateBinding BorderThickness}'" +
+                "                CornerRadius='8'" +
+                "                Padding='{TemplateBinding Padding}'" +
+                "                MaxWidth='340'>" +
+                "          <ContentPresenter TextElement.Foreground='{TemplateBinding Foreground}'/>" +
+                "        </Border>" +
+                "      </ControlTemplate>" +
+                "    </Setter.Value>" +
+                "  </Setter>" +
+                "</Style>";
+            Style ttStyle = (Style)System.Windows.Markup.XamlReader.Parse(ttXaml);
+            Resources[typeof(ToolTip)] = ttStyle;
+            if (Application.Current != null)
+                Application.Current.Resources[typeof(ToolTip)] = ttStyle;
+        }
+        catch { }
+
+        try
+        {
+            string tbXaml =
+                "<Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'" +
+                "       xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'" +
+                "       TargetType='{x:Type TextBox}'>" +
+                "  <Setter Property='Background' Value='{DynamicResource BgInput}'/>" +
+                "  <Setter Property='Foreground' Value='{DynamicResource FgPrimary}'/>" +
+                "  <Setter Property='CaretBrush' Value='{DynamicResource FgPrimary}'/>" +
+                "  <Setter Property='BorderBrush' Value='{DynamicResource BorderSub}'/>" +
+                "  <Setter Property='BorderThickness' Value='1'/>" +
+                "  <Setter Property='Template'>" +
+                "    <Setter.Value>" +
+                "      <ControlTemplate TargetType='{x:Type TextBox}'>" +
+                "        <Border x:Name='Bd' CornerRadius='8'" +
+                "                Background='{TemplateBinding Background}'" +
+                "                BorderBrush='{TemplateBinding BorderBrush}'" +
+                "                BorderThickness='{TemplateBinding BorderThickness}'" +
+                "                SnapsToDevicePixels='true'>" +
+                "          <ScrollViewer x:Name='PART_ContentHost' Margin='0' VerticalAlignment='{TemplateBinding VerticalContentAlignment}'/>" +
+                "        </Border>" +
+                "        <ControlTemplate.Triggers>" +
+                "          <Trigger Property='IsMouseOver' Value='true'>" +
+                "            <Setter TargetName='Bd' Property='BorderBrush' Value='{DynamicResource BorderStrong}'/>" +
+                "          </Trigger>" +
+                "          <Trigger Property='IsKeyboardFocused' Value='true'>" +
+                "            <Setter TargetName='Bd' Property='BorderBrush' Value='{DynamicResource Accent}'/>" +
+                "          </Trigger>" +
+                "        </ControlTemplate.Triggers>" +
+                "      </ControlTemplate>" +
+                "    </Setter.Value>" +
+                "  </Setter>" +
+                "</Style>";
+            Style tbStyle = (Style)System.Windows.Markup.XamlReader.Parse(tbXaml);
+            Resources[typeof(TextBox)] = tbStyle;
+            if (Application.Current != null)
+                Application.Current.Resources[typeof(TextBox)] = tbStyle;
         }
         catch { }
     }
 
     private void ApplyTitleBarTheme()
     {
+        ApplyTitleBarThemeToWindow(this);
+    }
+
+    private void ApplyTitleBarThemeToWindow(Window targetWindow)
+    {
         try
         {
-            IntPtr hwnd = new WindowInteropHelper(this).Handle;
+            if (targetWindow == null) return;
+            IntPtr hwnd = new WindowInteropHelper(targetWindow).Handle;
             if (hwnd == IntPtr.Zero) return;
-            int val = darkMode ? 1 : 0;
-            if (DwmSetWindowAttribute(hwnd, 20, ref val, sizeof(int)) != 0)
-                DwmSetWindowAttribute(hwnd, 19, ref val, sizeof(int));
+
+            int darkVal = darkMode ? 1 : 0;
+            if (DwmSetWindowAttribute(hwnd, 20, ref darkVal, sizeof(int)) != 0)
+                DwmSetWindowAttribute(hwnd, 19, ref darkVal, sizeof(int));
+
+            if (IsWindows11OrLater())
+            {
+                try
+                {
+                    // COLORREF 0x00BBGGRR matching BgApp and FgPrimary
+                    int captionColor = darkMode ? 0x0016100D : 0x00F9F6F4;
+                    int textColor = darkMode ? 0x00F8F5F3 : 0x001F1612;
+                    DwmSetWindowAttribute(hwnd, 35, ref captionColor, sizeof(int));
+                    DwmSetWindowAttribute(hwnd, 36, ref textColor, sizeof(int));
+                }
+                catch { }
+            }
         }
         catch { }
     }
@@ -1917,19 +2235,17 @@ public class SanLauncherWindow : Window
         badgeSidebarUpdate.MouseLeftButtonUp += delegate { SwitchTab("Setup"); };
         bottom.Children.Add(badgeSidebarUpdate);
 
-        btnThemeToggle = MakeButton(darkMode ? "Switch to Light Mode" : "Switch to Dark Mode", "BgInput", "FgPrimary", 0, 34, 12, false);
+        btnThemeToggle = MakeButton(GetThemeButtonLabel(), "BgCard", "FgPrimary", 0, 34, 12, false);
         btnThemeToggle.Margin = new Thickness(0, 0, 0, 10);
+        btnThemeToggle.ToolTip = "Click to cycle theme: System \u2192 Dark \u2192 Light";
         btnThemeToggle.Click += delegate
         {
-            darkMode = !darkMode;
-            ApplyThemeResources();
-            SaveLauncherConfig();
-            RefreshAll();
+            CycleThemeMode();
         };
         bottom.Children.Add(btnThemeToggle);
 
-        Border statusCard = new Border { BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(8), Padding = new Thickness(10, 8, 10, 8) };
-        statusCard.SetResourceReference(Border.BackgroundProperty, "BgInput");
+        Border statusCard = new Border { BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(10), Padding = new Thickness(11, 9, 11, 9) };
+        statusCard.SetResourceReference(Border.BackgroundProperty, "BgCard");
         statusCard.SetResourceReference(Border.BorderBrushProperty, "BorderSub");
         StackPanel stRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         dotSidebarStatus = new Border { Width = 8, Height = 8, CornerRadius = new CornerRadius(4), Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center };
@@ -2001,270 +2317,138 @@ public class SanLauncherWindow : Window
     // ==================== TAB 1: PLAY ====================
     private UIElement BuildPlayPage()
     {
-        ScrollViewer sv = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
-        StackPanel sp = new StackPanel();
-        sp.Children.Add(MakeTitle("Play", "Quick-tune console mode, ray tracing, resolution, FSR quality, and FPS cap."));
-
-        // Quick Launch Tuning Card
-        StackPanel qStack = new StackPanel();
-
-        // Top row: Detected GPU + Active FSR Version Badge
-        Grid gpuRow = new Grid { Margin = new Thickness(0, 0, 0, 14) };
-        gpuRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        gpuRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-        StackPanel gpuInfo = new StackPanel();
-        gpuInfo.Children.Add(MakeSectionLabel("DETECTED GPU"));
-        lblPlayGpuName = new TextBlock { Text = detectedGpuName, FontSize = 15, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 2, 0, 0) };
-        lblPlayGpuName.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
-        gpuInfo.Children.Add(lblPlayGpuName);
-        lblPlayReBar = new TextBlock { Text = detectedReBarStatus, FontSize = 11.5, Margin = new Thickness(0, 2, 0, 0), TextWrapping = TextWrapping.Wrap };
-        lblPlayReBar.SetResourceReference(TextBlock.ForegroundProperty, detectedReBarState == "on" ? "OkGreen" : (detectedReBarState == "off" ? "WarnAmber" : "FgMuted"));
-        gpuInfo.Children.Add(lblPlayReBar);
-        gpuRow.Children.Add(gpuInfo);
-
-        pillPlayFsrBadge = new Border
+        ScrollViewer sv = new ScrollViewer
         {
+            Margin = new Thickness(0),
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+        };
+        Border pageWrap = new Border { Padding = new Thickness(28, 22, 28, 22) };
+        StackPanel sp = new StackPanel();
+
+        // Clean Header: Title + Version Badge
+        Grid headerRow = new Grid { Margin = new Thickness(0, 0, 0, 12) };
+        headerRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        headerRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        StackPanel titleStack = new StackPanel();
+        StackPanel titleLine = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        TextBlock hdrTitle = new TextBlock { Text = "San AMD-Enhanced", FontSize = 24, FontWeight = FontWeights.Bold, VerticalAlignment = VerticalAlignment.Center };
+        hdrTitle.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
+        titleLine.Children.Add(hdrTitle);
+
+        Border verBadge = new Border
+        {
+            CornerRadius = new CornerRadius(11),
             BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(14),
-            Padding = new Thickness(12, 5, 12, 5),
+            Padding = new Thickness(9, 2, 9, 2),
+            Margin = new Thickness(10, 2, 0, 0),
             VerticalAlignment = VerticalAlignment.Center
         };
-        pillPlayFsrBadge.SetResourceReference(Border.BackgroundProperty, "BgInput");
-        pillPlayFsrBadge.SetResourceReference(Border.BorderBrushProperty, "BorderSub");
-        lblPlayFsrBadge = new TextBlock { FontSize = 12, FontWeight = FontWeights.Bold };
-        pillPlayFsrBadge.Child = lblPlayFsrBadge;
-        Grid.SetColumn(pillPlayFsrBadge, 1);
-        gpuRow.Children.Add(pillPlayFsrBadge);
+        verBadge.SetResourceReference(Border.BackgroundProperty, "BgPill");
+        verBadge.SetResourceReference(Border.BorderBrushProperty, "BorderSub");
+        TextBlock verTxt = new TextBlock { Text = "v" + GetCurrentAppVersion(), FontSize = 11.5, FontWeight = FontWeights.SemiBold };
+        verTxt.SetResourceReference(TextBlock.ForegroundProperty, "FgSecondary");
+        verBadge.Child = verTxt;
+        titleLine.Children.Add(verBadge);
+        titleStack.Children.Add(titleLine);
 
-        qStack.Children.Add(gpuRow);
+        TextBlock hdrSub = new TextBlock { Text = "Ready-to-play AMD-enhanced launcher with automatic hardware tuning.", FontSize = 12.5, Margin = new Thickness(0, 3, 0, 0), TextWrapping = TextWrapping.Wrap };
+        hdrSub.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
+        titleStack.Children.Add(hdrSub);
+        headerRow.Children.Add(titleStack);
+        sp.Children.Add(headerRow);
 
-        // Quick Controls Row 1: Console Mode | Ray Tracing | FPS Cap
-        Grid row1 = new Grid { Margin = new Thickness(0, 0, 0, 12) };
-        row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.15, GridUnitType.Star) });
-        row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.05, GridUnitType.Star) });
-        row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.95, GridUnitType.Star) });
-
-        // Console Mode
-        StackPanel colConsole = new StackPanel { Margin = new Thickness(0, 0, 12, 0) };
-        colConsole.Children.Add(MakeSectionLabel("CONSOLE MODE"));
-        StackPanel cRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 6, 0, 0) };
-        string[] cVals = new string[] { "series-x", "series-s" };
-        string[] cLabs = new string[] { "Series X", "Series S" };
-        for (int i = 0; i < cVals.Length; i++)
+        // Non-intrusive Update Available Banner (visible only when an update is found)
+        cardPlayUpdateBanner = new Border
         {
-            string cv = cVals[i];
-            Button cb = MakeButton(cLabs[i], "BgInput", "FgPrimary", 0, 32, 12, true);
-            cb.Padding = new Thickness(13, 0, 13, 0);
-            cb.Margin = new Thickness(0, 0, 6, 0);
-            cb.Tag = cv;
-            cb.Click += delegate { consoleMode = cv; SaveLauncherConfig(); RefreshAll(); };
-            playConsoleBtns.Add(cb);
-            cRow.Children.Add(cb);
-        }
-        colConsole.Children.Add(cRow);
-        row1.Children.Add(colConsole);
-
-        // Ray Tracing ON / OFF
-        StackPanel colRt = new StackPanel { Margin = new Thickness(0, 0, 12, 0) };
-        colRt.Children.Add(MakeSectionLabel("RAY TRACING"));
-        StackPanel rtRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 6, 0, 0) };
-        bool[] rtVals = new bool[] { true, false };
-        string[] rtLabs = new string[] { "RT ON", "RT OFF" };
-        for (int i = 0; i < rtVals.Length; i++)
-        {
-            bool rv = rtVals[i];
-            Button rb = MakeButton(rtLabs[i], "BgInput", "FgPrimary", 0, 32, 12, true);
-            rb.Padding = new Thickness(14, 0, 14, 0);
-            rb.Margin = new Thickness(0, 0, 6, 0);
-            rb.Tag = rv ? "1" : "0";
-            rb.Click += delegate { hwRt = rv; SaveLauncherConfig(); RefreshAll(); };
-            playRtBtns.Add(rb);
-            rtRow.Children.Add(rb);
-        }
-        colRt.Children.Add(rtRow);
-        Grid.SetColumn(colRt, 1);
-        row1.Children.Add(colRt);
-
-        // FPS Cap
-        StackPanel colFps = new StackPanel();
-        colFps.Children.Add(MakeSectionLabel("FPS CAP"));
-        cmbQuickFps = MakeCombo(FpsChoices);
-        cmbQuickFps.Margin = new Thickness(0, 6, 0, 0);
-        cmbQuickFps.SelectionChanged += delegate
-        {
-            if (suppressSync || cmbQuickFps.SelectedItem == null) return;
-            fpsCap = GetComboRawValue(cmbQuickFps);
-            SaveLauncherConfig();
-            RefreshAll();
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(12),
+            Padding = new Thickness(16, 10, 16, 10),
+            Margin = new Thickness(0, 0, 0, 10),
+            Visibility = Visibility.Collapsed
         };
-        colFps.Children.Add(cmbQuickFps);
-        Grid.SetColumn(colFps, 2);
-        row1.Children.Add(colFps);
+        cardPlayUpdateBanner.SetResourceReference(Border.BackgroundProperty, "OkSoft");
+        cardPlayUpdateBanner.SetResourceReference(Border.BorderBrushProperty, "OkGreen");
+        Grid updBannerGrid = new Grid();
+        updBannerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        updBannerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        lblPlayUpdateBannerText = new TextBlock { Text = "A new launcher update is available.", FontSize = 12.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap };
+        lblPlayUpdateBannerText.SetResourceReference(TextBlock.ForegroundProperty, "OkGreen");
+        updBannerGrid.Children.Add(lblPlayUpdateBannerText);
+        Button btnBannerUpdate = MakeButton("View Update", "BgCard", "FgPrimary", 104, 30, 12, true);
+        btnBannerUpdate.Margin = new Thickness(12, 0, 0, 0);
+        btnBannerUpdate.Click += delegate { SwitchTab("Setup"); };
+        Grid.SetColumn(btnBannerUpdate, 1);
+        updBannerGrid.Children.Add(btnBannerUpdate);
+        cardPlayUpdateBanner.Child = updBannerGrid;
+        sp.Children.Add(cardPlayUpdateBanner);
 
-        qStack.Children.Add(row1);
+        // Hero Launch Card
+        StackPanel heroStack = new StackPanel();
 
-        // Quick Controls Row 2: Output Resolution | FSR Quality (with dynamic internal resolution)
-        Grid row2 = new Grid();
-        row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.25, GridUnitType.Star) });
+        // Hardware & Protection Status Strip
+        pnlPlayStatusPills = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
+        heroStack.Children.Add(pnlPlayStatusPills);
 
-        StackPanel colRes = new StackPanel { Margin = new Thickness(0, 0, 12, 0) };
-        colRes.Children.Add(MakeSectionLabel("OUTPUT RESOLUTION"));
-        cmbQuickRes = MakeCombo(BuildResolutionChoices(GetF10Value("resolution")));
-        cmbQuickRes.Margin = new Thickness(0, 6, 0, 0);
-        cmbQuickRes.SelectionChanged += delegate
+        lblPlayReBar = new TextBlock { FontSize = 11.5, Margin = new Thickness(0, 0, 0, 9), TextWrapping = TextWrapping.Wrap };
+        lblPlayReBar.SetResourceReference(TextBlock.ForegroundProperty, detectedReBarState == "on" ? "OkGreen" : (detectedReBarState == "off" ? "WarnAmber" : "FgMuted"));
+        heroStack.Children.Add(lblPlayReBar);
+
+        // Primary Hero Actions Row
+        WrapPanel heroActions = new WrapPanel { Margin = new Thickness(0) };
+        btnPlayPrimary = MakeButton("Play GTA VI", "Accent", "AccentFg", 196, 44, 15, true);
+        btnPlayPrimary.Margin = new Thickness(0, 0, 10, 4);
+        btnPlayPrimary.Click += delegate
         {
-            if (suppressSync || cmbQuickRes.SelectedItem == null) return;
-            SetF10Value("resolution", GetComboRawValue(cmbQuickRes));
+            if (string.IsNullOrEmpty(gameExe) || !File.Exists(gameExe))
+            {
+                SwitchTab("Setup");
+                return;
+            }
+            LaunchGame();
         };
-        colRes.Children.Add(cmbQuickRes);
-        row2.Children.Add(colRes);
+        heroActions.Children.Add(btnPlayPrimary);
 
-        StackPanel colFsr = new StackPanel();
-        colFsr.Children.Add(MakeSectionLabel("FSR QUALITY (INTERNAL RENDER RESOLUTION)"));
-        cmbQuickFsr = MakeCombo(BuildFsrQualityChoices());
-        cmbQuickFsr.Margin = new Thickness(0, 6, 0, 0);
-        cmbQuickFsr.SelectionChanged += delegate
-        {
-            if (suppressSync || cmbQuickFsr.SelectedItem == null) return;
-            string picked = GetComboRawValue(cmbQuickFsr);
-            if (!string.Equals(picked, "default", StringComparison.OrdinalIgnoreCase) &&
-                string.Equals(GetF10Value("upscaler"), "off", StringComparison.OrdinalIgnoreCase))
-                f10Values["upscaler"] = "fsr";
-            SetF10Value("upscaler_mode", picked);
-        };
-        colFsr.Children.Add(cmbQuickFsr);
-        Grid.SetColumn(colFsr, 1);
-        row2.Children.Add(colFsr);
+        Button btnPreset = MakeButton("Apply Recommended", "BgInput", "FgPrimary", 168, 44, 12.5, true);
+        btnPreset.Margin = new Thickness(0, 0, 10, 4);
+        btnPreset.ToolTip = "Automatically tune settings for your detected GPU, VRAM, and CPU core count.";
+        btnPreset.Click += delegate { ApplyRecommendedPreset(); };
+        heroActions.Children.Add(btnPreset);
 
-        qStack.Children.Add(row2);
-
-        // Quick Controls Row 3: Custom WxH | HUD Placement | HUD Scale
-        Grid row3 = new Grid { Margin = new Thickness(0, 12, 0, 0) };
-        row3.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.15, GridUnitType.Star) });
-        row3.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        row3.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.95, GridUnitType.Star) });
-
-        StackPanel colCustomRes = new StackPanel { Margin = new Thickness(0, 0, 12, 0) };
-        colCustomRes.Children.Add(MakeSectionLabel("CUSTOM WxH (MULT. OF 8)"));
-        DockPanel customDock = new DockPanel { Margin = new Thickness(0, 6, 0, 0) };
-        Button btnQuickCustomRes = MakeButton("Set", "BgInput", "FgPrimary", 56, 32, 12, false);
-        btnQuickCustomRes.Margin = new Thickness(6, 0, 0, 0);
-        DockPanel.SetDock(btnQuickCustomRes, Dock.Right);
-        customDock.Children.Add(btnQuickCustomRes);
-        txtQuickCustomRes = new TextBox
-        {
-            Height = 32,
-            Padding = new Thickness(8, 5, 8, 5),
-            FontSize = 12.5,
-            VerticalContentAlignment = VerticalAlignment.Center,
-            ToolTip = "Enter custom WxH (e.g. 3440x1440). Rounded down to multiples of 8."
-        };
-        txtQuickCustomRes.SetResourceReference(Control.BackgroundProperty, "BgInput");
-        txtQuickCustomRes.SetResourceReference(Control.ForegroundProperty, "FgPrimary");
-        txtQuickCustomRes.SetResourceReference(Control.BorderBrushProperty, "BorderSub");
-        customDock.Children.Add(txtQuickCustomRes);
-        btnQuickCustomRes.Click += delegate { ApplyCustomResolutionText(txtQuickCustomRes.Text); };
-        txtQuickCustomRes.KeyDown += delegate(object s, KeyEventArgs e)
-        {
-            if (e.Key == Key.Enter) ApplyCustomResolutionText(txtQuickCustomRes.Text);
-        };
-        colCustomRes.Children.Add(customDock);
-        row3.Children.Add(colCustomRes);
-
-        StackPanel colHudPlace = new StackPanel { Margin = new Thickness(0, 0, 12, 0) };
-        colHudPlace.Children.Add(MakeSectionLabel("HUD PLACEMENT (LIVE)"));
-        cmbQuickHudPlacement = MakeCombo(BuildHudChoices(HudPlacementChoices, true));
-        cmbQuickHudPlacement.Margin = new Thickness(0, 6, 0, 0);
-        cmbQuickHudPlacement.SelectionChanged += delegate
-        {
-            if (suppressSync || cmbQuickHudPlacement.SelectedItem == null) return;
-            SetF10Value("hud_placement", GetComboRawValue(cmbQuickHudPlacement));
-        };
-        colHudPlace.Children.Add(cmbQuickHudPlacement);
-        Grid.SetColumn(colHudPlace, 1);
-        row3.Children.Add(colHudPlace);
-
-        StackPanel colHudScale = new StackPanel();
-        colHudScale.Children.Add(MakeSectionLabel("HUD SCALE (50%-150%)"));
-        cmbQuickHudScale = MakeCombo(BuildHudChoices(HudScaleChoices, false));
-        cmbQuickHudScale.Margin = new Thickness(0, 6, 0, 0);
-        cmbQuickHudScale.SelectionChanged += delegate
-        {
-            if (suppressSync || cmbQuickHudScale.SelectedItem == null) return;
-            SetF10Value("hud_scale", GetComboRawValue(cmbQuickHudScale));
-        };
-        colHudScale.Children.Add(cmbQuickHudScale);
-        Grid.SetColumn(colHudScale, 2);
-        row3.Children.Add(colHudScale);
-
-        qStack.Children.Add(row3);
-        sp.Children.Add(MakeCard(qStack));
-
-        // Active Profile Summary Card
-        StackPanel sumStack = new StackPanel();
-        sumStack.Children.Add(MakeSectionLabel("ACTIVE PROFILE SUMMARY"));
-        lblPlaySummary = new TextBlock { FontSize = 13, Margin = new Thickness(0, 4, 0, 12), TextWrapping = TextWrapping.Wrap };
-        lblPlaySummary.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
-        sumStack.Children.Add(lblPlaySummary);
-
-        Grid stats = new Grid();
-        stats.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        stats.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-        StackPanel stL = new StackPanel { Margin = new Thickness(0, 0, 10, 0) };
-        stL.Children.Add(MakeSectionLabel("GAME DIRECTORY"));
-        lblPlayGameStatus = new TextBlock { FontSize = 12.5, Margin = new Thickness(0, 3, 0, 0), TextTrimming = TextTrimming.CharacterEllipsis };
-        stL.Children.Add(lblPlayGameStatus);
-
-        StackPanel stR = new StackPanel();
-        stR.Children.Add(MakeSectionLabel("SHADER & PIPELINE CACHE"));
-        lblPlayCache = new TextBlock { FontSize = 12.5, Margin = new Thickness(0, 3, 0, 0) };
-        lblPlayCache.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
-        stR.Children.Add(lblPlayCache);
-        Grid.SetColumn(stR, 1);
-
-        stats.Children.Add(stL);
-        stats.Children.Add(stR);
-        sumStack.Children.Add(stats);
-        sp.Children.Add(MakeCard(sumStack));
-
-        // Primary Action Row
-        WrapPanel actions = new WrapPanel { Margin = new Thickness(0, 6, 0, 0) };
-        Button btnPlay = MakeButton("PLAY GAME", "Accent", "AccentFg", 185, 46, 15, true);
-        btnPlay.Margin = new Thickness(0, 0, 10, 8);
-        btnPlay.Click += delegate { LaunchGame(); };
-        actions.Children.Add(btnPlay);
-
-        btnPlayWarmup = MakeButton("Warm Up Shaders & Pipelines", "BgCard", "FgPrimary", 205, 46, 12.5, true);
-        btnPlayWarmup.Margin = new Thickness(0, 0, 10, 8);
+        btnPlayWarmup = MakeButton("Shader Warmup", "BgInput", "FgPrimary", 142, 44, 12.5, true);
+        btnPlayWarmup.Margin = new Thickness(0, 0, 10, 4);
+        btnPlayWarmup.ToolTip = "Precompile shaders and pipelines into cache\\ to reduce in-game hitching.";
         btnPlayWarmup.Click += delegate { ToggleShaderWarmup(); };
-        actions.Children.Add(btnPlayWarmup);
+        heroActions.Children.Add(btnPlayWarmup);
 
-        Button btnPreset = MakeButton("RDNA 4 Preset", "BgCard", "FgPrimary", 130, 46, 12.5, true);
-        btnPreset.Margin = new Thickness(0, 0, 10, 8);
-        btnPreset.Click += delegate { ApplyRdna4Preset(); };
-        actions.Children.Add(btnPreset);
-
-        Button btnLog = MakeButton("Crash Log", "BgCard", "FgPrimary", 100, 46, 12.5, false);
-        btnLog.Margin = new Thickness(0, 0, 0, 8);
+        Button btnLog = MakeButton("Crash Log", "BgInput", "FgPrimary", 98, 44, 12.5, false);
+        btnLog.Margin = new Thickness(0, 0, 0, 4);
         btnLog.Click += delegate { OpenCrashLog(); };
-        actions.Children.Add(btnLog);
+        heroActions.Children.Add(btnLog);
 
-        sp.Children.Add(actions);
+        heroStack.Children.Add(heroActions);
+
+        // Subtle divider + Quick Launch Row (Skip Intro + Active Profile Summary)
+        Border heroDiv = MakeDivider();
+        heroDiv.Margin = new Thickness(0, 6, 0, 9);
+        heroStack.Children.Add(heroDiv);
+
+        Grid quickMetaRow = new Grid { Margin = new Thickness(0) };
+        quickMetaRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        quickMetaRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
         StackPanel skipIntroRow = new StackPanel
         {
             Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(2, 0, 0, 6),
-            ToolTip = "Passes -skipToIIS to skip startup intro videos"
+            Margin = new Thickness(0, 0, 16, 0),
+            ToolTip = "Skips startup intro videos (-skipToIIS)"
         };
         ToolTipService.SetInitialShowDelay(skipIntroRow, 150);
         chkPlaySkipIntro = MakeSwitch(skipIntro);
-        chkPlaySkipIntro.Checked += delegate { if (!suppressSync) { skipIntro = true; SaveLauncherConfig(); } };
-        chkPlaySkipIntro.Unchecked += delegate { if (!suppressSync) { skipIntro = false; SaveLauncherConfig(); } };
+        chkPlaySkipIntro.Checked += delegate { if (!suppressSync) { skipIntro = true; SaveLauncherConfig(); RefreshAll(); } };
+        chkPlaySkipIntro.Unchecked += delegate { if (!suppressSync) { skipIntro = false; SaveLauncherConfig(); RefreshAll(); } };
         skipIntroRow.Children.Add(chkPlaySkipIntro);
         TextBlock lblSkipIntro = new TextBlock
         {
@@ -2272,13 +2456,32 @@ public class SanLauncherWindow : Window
             FontSize = 12.5,
             FontWeight = FontWeights.Medium,
             VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(8, 0, 0, 0),
+            Margin = new Thickness(9, 0, 0, 0),
             Cursor = Cursors.Hand
         };
         lblSkipIntro.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
         lblSkipIntro.MouseLeftButtonUp += delegate { chkPlaySkipIntro.IsChecked = !(chkPlaySkipIntro.IsChecked == true); };
         skipIntroRow.Children.Add(lblSkipIntro);
-        sp.Children.Add(skipIntroRow);
+        quickMetaRow.Children.Add(skipIntroRow);
+
+        lblPlaySummary = new TextBlock
+        {
+            FontSize = 12,
+            Margin = new Thickness(0),
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            TextWrapping = TextWrapping.Wrap,
+            TextAlignment = TextAlignment.Right
+        };
+        lblPlaySummary.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
+        Grid.SetColumn(lblPlaySummary, 1);
+        quickMetaRow.Children.Add(lblPlaySummary);
+        heroStack.Children.Add(quickMetaRow);
+
+        Border heroCard = MakeCard(heroStack);
+        heroCard.Padding = new Thickness(18, 13, 18, 13);
+        heroCard.Margin = new Thickness(0, 0, 0, 10);
+        sp.Children.Add(heroCard);
 
         // Live Warmup Progress Panel on Play Tab (shown when warmup is active or finished)
         StackPanel playWarmInner = new StackPanel();
@@ -2299,22 +2502,240 @@ public class SanLauncherWindow : Window
         playWarmInner.Children.Add(pbPlayWarmup);
         playWarmInner.Children.Add(MakeWarmupHelperNote());
         cardPlayWarmup = MakeCard(playWarmInner);
-        cardPlayWarmup.Margin = new Thickness(0, 4, 0, 8);
+        cardPlayWarmup.Padding = new Thickness(18, 13, 18, 13);
+        cardPlayWarmup.Margin = new Thickness(0, 0, 0, 10);
         cardPlayWarmup.Visibility = Visibility.Collapsed;
         sp.Children.Add(cardPlayWarmup);
 
-        lblPlayFeedback = new TextBlock { Text = "All F10 graphics settings sync two-way with data\\7952987A\\settings.ini.", FontSize = 12, Margin = new Thickness(2, 6, 0, 0), TextWrapping = TextWrapping.Wrap };
+        // Quick Tuning Card (Clean Secondary Surface)
+        StackPanel qStack = new StackPanel();
+        qStack.Children.Add(MakeSectionLabel("QUICK TUNING"));
+
+        // Quick Controls Row 1: Console Mode | Ray Tracing | FPS Cap
+        Grid row1 = new Grid { Margin = new Thickness(0, 8, 0, 9) };
+        row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.15, GridUnitType.Star) });
+        row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+        row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+        row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+        row1.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+
+        // Console Mode
+        StackPanel colConsole = new StackPanel();
+        colConsole.Children.Add(MakeFieldLabel("Graphics Profile"));
+        Grid cRow = new Grid { Margin = new Thickness(0, 4, 0, 0) };
+        cRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        cRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
+        cRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        string[] cVals = new string[] { "series-x", "series-s" };
+        string[] cLabs = new string[] { "Series X", "Series S" };
+        for (int i = 0; i < cVals.Length; i++)
+        {
+            string cv = cVals[i];
+            Button cb = MakeButton(cLabs[i], "BgInput", "FgPrimary", 0, 32, 12, true);
+            cb.Padding = new Thickness(10, 0, 10, 0);
+            cb.Tag = cv;
+            cb.Click += delegate { consoleMode = cv; SaveLauncherConfig(); RefreshAll(); };
+            playConsoleBtns.Add(cb);
+            Grid.SetColumn(cb, i == 0 ? 0 : 2);
+            cRow.Children.Add(cb);
+        }
+        colConsole.Children.Add(cRow);
+        row1.Children.Add(colConsole);
+
+        // Ray Tracing ON / OFF
+        StackPanel colRt = new StackPanel();
+        colRt.Children.Add(MakeFieldLabel("Ray Tracing"));
+        Grid rtRow = new Grid { Margin = new Thickness(0, 4, 0, 0) };
+        rtRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        rtRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
+        rtRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        bool[] rtVals = new bool[] { true, false };
+        string[] rtLabs = new string[] { "RT On", "RT Off" };
+        for (int i = 0; i < rtVals.Length; i++)
+        {
+            bool rv = rtVals[i];
+            Button rb = MakeButton(rtLabs[i], "BgInput", "FgPrimary", 0, 32, 12, true);
+            rb.Padding = new Thickness(10, 0, 10, 0);
+            rb.Tag = rv ? "1" : "0";
+            rb.Click += delegate { hwRt = rv; SaveLauncherConfig(); RefreshAll(); };
+            playRtBtns.Add(rb);
+            Grid.SetColumn(rb, i == 0 ? 0 : 2);
+            rtRow.Children.Add(rb);
+        }
+        colRt.Children.Add(rtRow);
+        Grid.SetColumn(colRt, 2);
+        row1.Children.Add(colRt);
+
+        // FPS Cap
+        StackPanel colFps = new StackPanel();
+        colFps.Children.Add(MakeFieldLabel("Frame Rate Cap"));
+        cmbQuickFps = MakeCombo(FpsChoices);
+        cmbQuickFps.Margin = new Thickness(0, 4, 0, 0);
+        cmbQuickFps.SelectionChanged += delegate
+        {
+            if (suppressSync || cmbQuickFps.SelectedItem == null) return;
+            fpsCap = GetComboRawValue(cmbQuickFps);
+            SaveLauncherConfig();
+            RefreshAll();
+        };
+        colFps.Children.Add(cmbQuickFps);
+        Grid.SetColumn(colFps, 4);
+        row1.Children.Add(colFps);
+
+        qStack.Children.Add(row1);
+
+        // Quick Controls Row 2: Output Resolution | FSR Quality (aligned to same column axes)
+        Grid row2 = new Grid { Margin = new Thickness(0) };
+        row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.15, GridUnitType.Star) });
+        row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+        row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+        row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+        row2.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+
+        StackPanel colRes = new StackPanel();
+        colRes.Children.Add(MakeFieldLabel("Output Resolution"));
+        cmbQuickRes = MakeCombo(BuildResolutionChoices(GetF10Value("resolution")));
+        cmbQuickRes.Margin = new Thickness(0, 4, 0, 0);
+        cmbQuickRes.SelectionChanged += delegate
+        {
+            if (suppressSync || cmbQuickRes.SelectedItem == null) return;
+            SetF10Value("resolution", GetComboRawValue(cmbQuickRes));
+        };
+        colRes.Children.Add(cmbQuickRes);
+        row2.Children.Add(colRes);
+
+        StackPanel colFsr = new StackPanel();
+        colFsr.Children.Add(MakeFieldLabel("FSR Quality (Internal Render Resolution)"));
+        cmbQuickFsr = MakeCombo(BuildFsrQualityChoices());
+        cmbQuickFsr.Margin = new Thickness(0, 4, 0, 0);
+        cmbQuickFsr.SelectionChanged += delegate
+        {
+            if (suppressSync || cmbQuickFsr.SelectedItem == null) return;
+            string picked = GetComboRawValue(cmbQuickFsr);
+            if (!string.Equals(picked, "default", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(GetF10Value("upscaler"), "off", StringComparison.OrdinalIgnoreCase))
+                f10Values["upscaler"] = "fsr";
+            SetF10Value("upscaler_mode", picked);
+        };
+        colFsr.Children.Add(cmbQuickFsr);
+        Grid.SetColumn(colFsr, 2);
+        Grid.SetColumnSpan(colFsr, 3);
+        row2.Children.Add(colFsr);
+
+        qStack.Children.Add(row2);
+
+        // Quick Controls Row 3: Custom WxH | HUD Placement | HUD Scale
+        Grid row3 = new Grid { Margin = new Thickness(0, 9, 0, 0) };
+        row3.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.15, GridUnitType.Star) });
+        row3.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+        row3.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+        row3.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+        row3.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
+
+        StackPanel colCustomRes = new StackPanel();
+        colCustomRes.Children.Add(MakeFieldLabel("Custom WxH"));
+        DockPanel customDock = new DockPanel { Margin = new Thickness(0, 4, 0, 0) };
+        Button btnQuickCustomRes = MakeButton("Set", "BgInput", "FgPrimary", 56, 32, 12, false);
+        btnQuickCustomRes.Margin = new Thickness(6, 0, 0, 0);
+        DockPanel.SetDock(btnQuickCustomRes, Dock.Right);
+        customDock.Children.Add(btnQuickCustomRes);
+        txtQuickCustomRes = new TextBox
+        {
+            Height = 32,
+            Padding = new Thickness(9, 5, 9, 5),
+            FontSize = 12.5,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            ToolTip = "Enter custom WxH (e.g. 3440x1440). Rounded down to multiples of 8."
+        };
+        txtQuickCustomRes.SetResourceReference(Control.BackgroundProperty, "BgInput");
+        txtQuickCustomRes.SetResourceReference(Control.ForegroundProperty, "FgPrimary");
+        txtQuickCustomRes.SetResourceReference(Control.BorderBrushProperty, "BorderSub");
+        customDock.Children.Add(txtQuickCustomRes);
+        btnQuickCustomRes.Click += delegate { ApplyCustomResolutionText(txtQuickCustomRes.Text); };
+        txtQuickCustomRes.KeyDown += delegate(object s, KeyEventArgs e)
+        {
+            if (e.Key == Key.Enter) ApplyCustomResolutionText(txtQuickCustomRes.Text);
+        };
+        colCustomRes.Children.Add(customDock);
+        row3.Children.Add(colCustomRes);
+
+        StackPanel colHudPlace = new StackPanel();
+        colHudPlace.Children.Add(MakeFieldLabel("HUD Placement"));
+        cmbQuickHudPlacement = MakeCombo(BuildHudChoices(HudPlacementChoices, true));
+        cmbQuickHudPlacement.Margin = new Thickness(0, 4, 0, 0);
+        cmbQuickHudPlacement.SelectionChanged += delegate
+        {
+            if (suppressSync || cmbQuickHudPlacement.SelectedItem == null) return;
+            SetF10Value("hud_placement", GetComboRawValue(cmbQuickHudPlacement));
+        };
+        colHudPlace.Children.Add(cmbQuickHudPlacement);
+        Grid.SetColumn(colHudPlace, 2);
+        row3.Children.Add(colHudPlace);
+
+        StackPanel colHudScale = new StackPanel();
+        colHudScale.Children.Add(MakeFieldLabel("HUD Scale"));
+        cmbQuickHudScale = MakeCombo(BuildHudChoices(HudScaleChoices, false));
+        cmbQuickHudScale.Margin = new Thickness(0, 4, 0, 0);
+        cmbQuickHudScale.SelectionChanged += delegate
+        {
+            if (suppressSync || cmbQuickHudScale.SelectedItem == null) return;
+            SetF10Value("hud_scale", GetComboRawValue(cmbQuickHudScale));
+        };
+        colHudScale.Children.Add(cmbQuickHudScale);
+        Grid.SetColumn(colHudScale, 4);
+        row3.Children.Add(colHudScale);
+
+        qStack.Children.Add(row3);
+
+        // Compact Status Footer inside Quick Tuning Card: Game Directory & Shader Cache
+        Border qDiv = MakeDivider();
+        qDiv.Margin = new Thickness(0, 10, 0, 9);
+        qStack.Children.Add(qDiv);
+
+        Grid stats = new Grid();
+        stats.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        stats.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
+        stats.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        StackPanel stL = new StackPanel();
+        stL.Children.Add(MakeSectionLabel("GAME DIRECTORY"));
+        lblPlayGameStatus = new TextBlock { FontSize = 12.5, Margin = new Thickness(0, 2, 0, 0), TextTrimming = TextTrimming.CharacterEllipsis };
+        stL.Children.Add(lblPlayGameStatus);
+
+        StackPanel stR = new StackPanel();
+        stR.Children.Add(MakeSectionLabel("SHADER & PIPELINE CACHE"));
+        lblPlayCache = new TextBlock { FontSize = 12.5, Margin = new Thickness(0, 2, 0, 0), TextTrimming = TextTrimming.CharacterEllipsis };
+        lblPlayCache.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
+        stR.Children.Add(lblPlayCache);
+        Grid.SetColumn(stR, 2);
+
+        stats.Children.Add(stL);
+        stats.Children.Add(stR);
+        qStack.Children.Add(stats);
+
+        Border quickCard = MakeCard(qStack);
+        quickCard.Padding = new Thickness(18, 13, 18, 13);
+        quickCard.Margin = new Thickness(0, 0, 0, 8);
+        sp.Children.Add(quickCard);
+
+        lblPlayFeedback = new TextBlock { Text = "All in-game F10 graphics settings sync two-way with data\\7952987A\\settings.ini.", FontSize = 12, Margin = new Thickness(2, 0, 0, 0), TextWrapping = TextWrapping.Wrap };
         lblPlayFeedback.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
         sp.Children.Add(lblPlayFeedback);
 
-        sv.Content = sp;
+        pageWrap.Child = sp;
+        sv.Content = pageWrap;
         return sv;
     }
 
     // ==================== TAB 2: SETUP ====================
     private UIElement BuildSetupPage()
     {
-        ScrollViewer sv = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+        ScrollViewer sv = new ScrollViewer
+        {
+            Margin = new Thickness(0),
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+        };
+        Border pageWrap = new Border { Padding = new Thickness(28, 22, 28, 22) };
         StackPanel sp = new StackPanel();
         sp.Children.Add(MakeTitle("Setup", "Select your unpacked game directory, verify/download runtime DLLs, and warm up caches."));
 
@@ -2546,7 +2967,8 @@ public class SanLauncherWindow : Window
         lblSetupFeedback.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
         sp.Children.Add(lblSetupFeedback);
 
-        sv.Content = sp;
+        pageWrap.Child = sp;
+        sv.Content = pageWrap;
         return sv;
     }
 
@@ -2567,7 +2989,12 @@ public class SanLauncherWindow : Window
     // ==================== TAB 3: SAVES ====================
     private UIElement BuildSavesPage()
     {
-        ScrollViewer sv = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+        ScrollViewer sv = new ScrollViewer
+        {
+            Margin = new Thickness(0),
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+        };
+        Border pageWrap = new Border { Padding = new Thickness(28, 22, 28, 22) };
         StackPanel sp = new StackPanel();
         sp.Children.Add(MakeTitle("Saves", "Back up, restore, or import both saves and storage folders safely."));
 
@@ -2629,7 +3056,8 @@ public class SanLauncherWindow : Window
         lblSaveFeedback.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
         sp.Children.Add(lblSaveFeedback);
 
-        sv.Content = sp;
+        pageWrap.Child = sp;
+        sv.Content = pageWrap;
         return sv;
     }
 
@@ -2638,7 +3066,7 @@ public class SanLauncherWindow : Window
     {
         DockPanel dock = new DockPanel();
 
-        StackPanel top = new StackPanel();
+        StackPanel top = new StackPanel { Margin = new Thickness(28, 22, 28, 0) };
         top.Children.Add(MakeTitle("Settings", "Every launcher flag, controls.ini setting, and in-game F10 option synced with settings.ini."));
 
         Grid searchGrid = new Grid { Margin = new Thickness(0, 0, 0, 10) };
@@ -2692,15 +3120,15 @@ public class SanLauncherWindow : Window
         WrapPanel catBar = new WrapPanel { Margin = new Thickness(0, 0, 0, 10) };
         string[] cats = new string[]
         {
-            "Launcher & Warmup", "Controls (M&K)", "Picture", "Frame Gen",
+            "General", "Picture", "Frame Gen",
             "Distance & LOD", "Quality", "Shadows & RT", "Water & Reflections",
             "Textures", "All F10"
         };
         for (int i = 0; i < cats.Length; i++)
         {
             string cat = cats[i];
-            Button cb = MakeButton(cat, "BgCard", "FgPrimary", 0, 29, 11.5, true);
-            cb.Padding = new Thickness(11, 0, 11, 0);
+            Button cb = MakeButton(cat, "BgCard", "FgPrimary", 0, 30, 11.5, true);
+            cb.Padding = new Thickness(12, 0, 12, 0);
             cb.Margin = new Thickness(0, 0, 6, 6);
             cb.Click += delegate { ShowSettingsCategory(cat); };
             settingsCatBtns[cat] = cb;
@@ -2710,9 +3138,10 @@ public class SanLauncherWindow : Window
         DockPanel.SetDock(top, Dock.Top);
         dock.Children.Add(top);
 
-        StackPanel footer = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 12, 0, 0) };
-        Button btnPreset = MakeButton("RDNA 4 Recommended", "Accent", "AccentFg", 165, 34, 12, true);
-        btnPreset.Click += delegate { ApplyRdna4Preset(); };
+        StackPanel footer = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(28, 12, 28, 22) };
+        Button btnPreset = MakeButton("Apply Recommended", "Accent", "AccentFg", 162, 34, 12, true);
+        btnPreset.ToolTip = "Automatically tune settings for your detected GPU, VRAM, and CPU.";
+        btnPreset.Click += delegate { ApplyRecommendedPreset(); };
         footer.Children.Add(btnPreset);
 
         Button btnResetAll = MakeButton("Reset All F10 to Default", "BgCard", "FgPrimary", 175, 34, 12, false);
@@ -2744,12 +3173,18 @@ public class SanLauncherWindow : Window
         DockPanel.SetDock(footer, Dock.Bottom);
         dock.Children.Add(footer);
 
-        ScrollViewer sv = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
-        pnlSettingsContent = new StackPanel { Margin = new Thickness(0, 0, 8, 0) };
-        sv.Content = pnlSettingsContent;
+        ScrollViewer sv = new ScrollViewer
+        {
+            Margin = new Thickness(0),
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+        };
+        Border pageWrap = new Border { Padding = new Thickness(28, 0, 28, 10) };
+        pnlSettingsContent = new StackPanel();
+        pageWrap.Child = pnlSettingsContent;
+        sv.Content = pageWrap;
         dock.Children.Add(sv);
 
-        ShowSettingsCategory("Launcher & Warmup");
+        ShowSettingsCategory("General");
         return dock;
     }
 
@@ -2764,6 +3199,8 @@ public class SanLauncherWindow : Window
 
     private void ShowSettingsCategory(string category)
     {
+        if (category == "Launcher & Warmup" || category == "Controls (M&K)")
+            category = "General";
         activeSettingsGroup = category;
         string filter = (txtSettingsSearch != null && txtSettingsSearch.Text != null) ? txtSettingsSearch.Text.Trim() : "";
         bool searching = filter.Length > 0;
@@ -2773,6 +3210,7 @@ public class SanLauncherWindow : Window
             bool active = (!searching && kv.Key == category);
             kv.Value.SetResourceReference(Button.BackgroundProperty, active ? "Accent" : "BgCard");
             kv.Value.SetResourceReference(Button.ForegroundProperty, active ? "AccentFg" : "FgPrimary");
+            kv.Value.SetResourceReference(Button.BorderBrushProperty, active ? "Accent" : "BorderSub");
         }
 
         suppressSync = true;
@@ -2781,97 +3219,388 @@ public class SanLauncherWindow : Window
             pnlSettingsContent.Children.Clear();
             f10Combos.Clear();
             chkWeatherFix = null;
+            chkSettingsSkipIntro = null;
+            cmbSettingsTheme = null;
             txtSettingsCustomRes = null;
 
-            if (searching || category == "Launcher & Warmup")
+            if (searching || category == "General")
             {
-                StackPanel card1 = new StackPanel();
-                card1.Children.Add(MakeSectionLabel("CONSOLE, WARMUP & RUNTIME OPTIONS"));
-                int c1Count = 0;
-                if (MatchesFilter(filter, "Console Profile --console", consoleMode, ""))
-                { card1.Children.Add(MakeComboRow("Console Profile (--console)", new string[] { "series-x", "series-s" }, consoleMode, delegate(string v) { consoleMode = v; SaveLauncherConfig(); RefreshAll(); })); c1Count++; }
-                if (MatchesFilter(filter, "FPS Cap LARP_FRAME_RATE", fpsCap, ""))
-                { card1.Children.Add(MakeComboRow("FPS Cap (LARP_FRAME_RATE)", FpsChoices, fpsCap, delegate(string v) { fpsCap = v; SaveLauncherConfig(); RefreshAll(); })); c1Count++; }
-                if (MatchesFilter(filter, "Startup Display Mode LARP_DISPLAY_MODE", displayMode, ""))
-                { card1.Children.Add(MakeComboRow("Startup Display Mode (LARP_DISPLAY_MODE)", new string[] { "borderless", "windowed", "fullscreen" }, displayMode, delegate(string v) { displayMode = v; SaveLauncherConfig(); })); c1Count++; }
-                if (MatchesFilter(filter, "Shader Compile Threads LARP_PRELOAD_THREADS LARP_PRELOAD_CPU", preloadThreads, ""))
-                { card1.Children.Add(MakeComboRow("Shader Compile Threads (LARP_PRELOAD_THREADS)", PreloadThreadChoices, preloadThreads, delegate(string v) { preloadThreads = v; SaveLauncherConfig(); RefreshAll(); })); c1Count++; }
-                if (MatchesFilter(filter, "PSO Wait Limit LARP_PIPELINE_WAIT_MS", psoWait, ""))
-                { card1.Children.Add(MakeComboRow("PSO Wait Limit (LARP_PIPELINE_WAIT_MS)", new string[] { "1", "8", "0" }, psoWait, delegate(string v) { psoWait = v; SaveLauncherConfig(); RefreshAll(); })); c1Count++; }
-                if (MatchesFilter(filter, "Stream Budget MB --stream-budget", streamBudget, ""))
-                { card1.Children.Add(MakeComboRow("Stream Budget MB (--stream-budget)", new string[] { "Auto", "2000", "2500", "3000", "4096" }, streamBudget, delegate(string v) { streamBudget = v; SaveLauncherConfig(); })); c1Count++; }
-                if (MatchesFilter(filter, "Button Prompts LARP_PROMPTS", promptStyle, ""))
-                { card1.Children.Add(MakeComboRow("Button Prompts (LARP_PROMPTS)", new string[] { "auto", "playstation", "keys", "xbox" }, promptStyle, delegate(string v) { promptStyle = v; SaveLauncherConfig(); })); c1Count++; }
-                if (MatchesFilter(filter, "BVH Atomic Fences LARP_BVH_FENCES", bvhFences, ""))
-                { card1.Children.Add(MakeComboRow("BVH Atomic Fences (LARP_BVH_FENCES)", new string[] { "Auto", "0", "1" }, bvhFences, delegate(string v) { bvhFences = v; SaveLauncherConfig(); })); c1Count++; }
-                if (c1Count > 0) pnlSettingsContent.Children.Add(MakeCard(card1));
+                // ---- Card 1: Display & Performance ----
+                StackPanel dispCard = new StackPanel();
+                dispCard.Children.Add(MakeSectionLabel("DISPLAY & PERFORMANCE"));
+                int dispCount = 0;
 
-                StackPanel card2 = new StackPanel();
-                card2.Children.Add(MakeSectionLabel("PERFORMANCE, DISPLAY & DIAGNOSTIC SWITCHES"));
-                int c2Count = 0;
-                if (MatchesFilter(filter, "Hardware Ray Tracing LARP_HW_RT", "", ""))
-                { card2.Children.Add(MakeToggleRow("Hardware Ray Tracing (LARP_HW_RT)", hwRt, delegate(bool b) { hwRt = b; SaveLauncherConfig(); RefreshAll(); })); c2Count++; }
-                if (MatchesFilter(filter, "Even Frame Pacing LARP_EVEN_PACING", "", ""))
-                { card2.Children.Add(MakeToggleRow("Even Frame Pacing (LARP_EVEN_PACING)", evenPacing, delegate(bool b) { evenPacing = b; SaveLauncherConfig(); RefreshAll(); })); c2Count++; }
-                if (MatchesFilter(filter, "Async In-World Shader Compile LARP_COMPILE_ASYNC", "", ""))
-                { card2.Children.Add(MakeToggleRow("Async In-World Shader Compile (LARP_COMPILE_ASYNC)", asyncCompile, delegate(bool b) { asyncCompile = b; SaveLauncherConfig(); })); c2Count++; }
-                if (MatchesFilter(filter, "Precompile Pipelines Before Menu LARP_PIPELINE_HOLD", "", ""))
-                { card2.Children.Add(MakeToggleRow("Precompile Pipelines Before Menu (LARP_PIPELINE_HOLD=all)", holdAll, delegate(bool b) { holdAll = b; SaveLauncherConfig(); })); c2Count++; }
-                if (MatchesFilter(filter, "Skip Empty Command Lists LARP_SKIP_EMPTY_LISTS", "", ""))
-                { card2.Children.Add(MakeToggleRow("Skip Empty Command Lists (LARP_SKIP_EMPTY_LISTS)", skipEmpty, delegate(bool b) { skipEmpty = b; SaveLauncherConfig(); })); c2Count++; }
-                if (MatchesFilter(filter, "Native HDR10 Output LARP_HDR", "", ""))
+                if (MatchesFilter(filter, "Graphics Profile Console Profile", "--console", consoleMode))
                 {
-                    string hdrTip = "Enable Windows HDR first. In-game, open Settings > Display > HDR Calibration and adjust the Paper White slider by one step to activate HDR.";
-                    FrameworkElement hdrRow = (FrameworkElement)MakeToggleRow("Native HDR10 Output (LARP_HDR)", hdrEnabled, delegate(bool b) { hdrEnabled = b; SaveLauncherConfig(); });
-                    hdrRow.ToolTip = hdrTip;
-                    ToolTipService.SetInitialShowDelay(hdrRow, 150);
-                    card2.Children.Add(hdrRow);
-                    TextBlock hdrNote = new TextBlock { Text = hdrTip, FontSize = 11.5, Margin = new Thickness(0, 2, 56, 2), TextWrapping = TextWrapping.Wrap };
-                    hdrNote.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
-                    card2.Children.Add(hdrNote);
-                    c2Count++;
+                    dispCard.Children.Add(MakeTitledComboRow(
+                        "Graphics Profile",
+                        "Choose Xbox Series X for higher fidelity or Series S for lower VRAM usage.",
+                        "Flag: --console",
+                        new object[] { new ComboChoice("series-x", "Xbox Series X"), new ComboChoice("series-s", "Xbox Series S") },
+                        consoleMode,
+                        delegate(string v) { consoleMode = v; SaveLauncherConfig(); RefreshAll(); }));
+                    dispCount++;
                 }
-                if (MatchesFilter(filter, "Dynamic VRAM Governor LARP_DYNAMIC_VRAM", "", ""))
-                { card2.Children.Add(MakeToggleRow("Dynamic VRAM Governor 8-10 GB (LARP_DYNAMIC_VRAM)", dynamicVram, delegate(bool b) { dynamicVram = b; SaveLauncherConfig(); })); c2Count++; }
-                if (MatchesFilter(filter, "Startup Performance Overlay LARP_PERF_OVERLAY", "", ""))
-                { card2.Children.Add(MakeToggleRow("Startup Performance Overlay (LARP_PERF_OVERLAY)", perfOverlay, delegate(bool b) { perfOverlay = b; SaveLauncherConfig(); })); c2Count++; }
-                if (MatchesFilter(filter, "GPU Crash Breadcrumbs DRED LARP_D3D12_DRED", "", ""))
-                { card2.Children.Add(MakeToggleRow("GPU Crash Breadcrumbs / DRED (LARP_D3D12_DRED)", dredEnabled, delegate(bool b) { dredEnabled = b; SaveLauncherConfig(); })); c2Count++; }
-                if (MatchesFilter(filter, "Disable 30s Title Watchdog LARP_TITLE_WATCHDOG", "", ""))
-                { card2.Children.Add(MakeToggleRow("Disable 30s Title Watchdog (LARP_TITLE_WATCHDOG=0)", disableWatchdog, delegate(bool b) { disableWatchdog = b; SaveLauncherConfig(); })); c2Count++; }
-                if (MatchesFilter(filter, "Silence Startup Advisor LARP_NO_ADVISOR", "", ""))
-                { card2.Children.Add(MakeToggleRow("Silence Startup Advisor (LARP_NO_ADVISOR)", silentAdvisor, delegate(bool b) { silentAdvisor = b; SaveLauncherConfig(); })); c2Count++; }
-                if (MatchesFilter(filter, "Skip Intro Videos -skipToIIS", "", ""))
-                { card2.Children.Add(MakeToggleRow("Skip Intro Videos (-skipToIIS)", skipIntro, delegate(bool b) { skipIntro = b; SaveLauncherConfig(); RefreshAll(); })); c2Count++; }
-                if (c2Count > 0) pnlSettingsContent.Children.Add(MakeCard(card2));
+                if (MatchesFilter(filter, "Frame Rate Cap FPS Cap", "LARP_FRAME_RATE", fpsCap))
+                {
+                    dispCard.Children.Add(MakeTitledComboRow(
+                        "Frame Rate Cap",
+                        "Limits maximum frame rate for steadier frame times.",
+                        "Env: LARP_FRAME_RATE",
+                        (object[])FpsChoices,
+                        fpsCap,
+                        delegate(string v) { fpsCap = v; SaveLauncherConfig(); RefreshAll(); }));
+                    dispCount++;
+                }
+                if (MatchesFilter(filter, "Startup Display Mode", "LARP_DISPLAY_MODE", displayMode))
+                {
+                    dispCard.Children.Add(MakeTitledComboRow(
+                        "Startup Display Mode",
+                        "Window presentation mode when the game launches.",
+                        "Env: LARP_DISPLAY_MODE",
+                        new object[] { new ComboChoice("borderless", "Borderless Fullscreen"), new ComboChoice("windowed", "Windowed"), new ComboChoice("fullscreen", "Fullscreen") },
+                        displayMode,
+                        delegate(string v) { displayMode = v; SaveLauncherConfig(); }));
+                    dispCount++;
+                }
+                if (MatchesFilter(filter, "Hardware Ray Tracing RT", "LARP_HW_RT", ""))
+                {
+                    dispCard.Children.Add(MakeTitledToggleRow(
+                        "Hardware Ray Tracing",
+                        "Enables hardware-accelerated ray-traced lighting and shadows on supported GPUs.",
+                        "Env: LARP_HW_RT",
+                        hwRt,
+                        delegate(bool b) { hwRt = b; SaveLauncherConfig(); RefreshAll(); }));
+                    dispCount++;
+                }
+                if (MatchesFilter(filter, "Native HDR10 Output", "LARP_HDR", ""))
+                {
+                    string hdrNoteText = "Enable Windows HDR first. In-game, open Settings > Display > HDR Calibration and adjust the Paper White slider by one step to activate HDR.";
+                    dispCard.Children.Add(MakeTitledToggleRow(
+                        "Native HDR10",
+                        "Outputs native 10-bit HDR10 when Windows HDR is active.",
+                        "Env: LARP_HDR \u2014 " + hdrNoteText,
+                        hdrEnabled,
+                        delegate(bool b) { hdrEnabled = b; SaveLauncherConfig(); }));
+                    Border hdrCallout = new Border
+                    {
+                        CornerRadius = new CornerRadius(8),
+                        BorderThickness = new Thickness(1),
+                        Padding = new Thickness(10, 7, 10, 7),
+                        Margin = new Thickness(0, 6, 0, 2)
+                    };
+                    hdrCallout.SetResourceReference(Border.BackgroundProperty, "BgInput");
+                    hdrCallout.SetResourceReference(Border.BorderBrushProperty, "BorderSub");
+                    TextBlock hdrNote = new TextBlock { Text = hdrNoteText, FontSize = 11.5, TextWrapping = TextWrapping.Wrap };
+                    hdrNote.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
+                    hdrCallout.Child = hdrNote;
+                    dispCard.Children.Add(hdrCallout);
+                    dispCount++;
+                }
+                if (MatchesFilter(filter, "Smooth Frame Pacing Even Frame Pacing", "LARP_EVEN_PACING", ""))
+                {
+                    dispCard.Children.Add(MakeTitledToggleRow(
+                        "Smooth Frame Pacing",
+                        "Evens out frame presentation intervals to reduce micro-stutter.",
+                        "Env: LARP_EVEN_PACING",
+                        evenPacing,
+                        delegate(bool b) { evenPacing = b; SaveLauncherConfig(); RefreshAll(); }));
+                    dispCount++;
+                }
+                if (dispCount > 0) pnlSettingsContent.Children.Add(MakeCard(dispCard));
 
-                if (!searching) return;
-            }
+                // ---- Card 2: Gameplay & Input ----
+                StackPanel inputCard = new StackPanel();
+                inputCard.Children.Add(MakeSectionLabel("GAMEPLAY & INPUT"));
+                int inputCount = 0;
 
-            if (searching || category == "Controls (M&K)")
-            {
-                StackPanel ctrlCard = new StackPanel();
-                ctrlCard.Children.Add(MakeSectionLabel("MOUSE, KEYBOARD & controls.ini"));
-                int ctrlCount = 0;
-                if (MatchesFilter(filter, "Input Mode LARP_CONTROLS", controlsMode, ""))
-                { ctrlCard.Children.Add(MakeComboRow("Input Mode (LARP_CONTROLS)", new string[] { "auto", "mnk", "pad" }, controlsMode, delegate(string v) { controlsMode = v; SaveLauncherConfig(); })); ctrlCount++; }
-                if (MatchesFilter(filter, "Mouse Sensitivity controls.ini", mouseSensitivity, ""))
-                { ctrlCard.Children.Add(MakeComboRow("Mouse Sensitivity (controls.ini)", new string[] { "0.5", "0.75", "1.0", "1.25", "1.5", "2.0", "2.5", "3.0" }, mouseSensitivity, delegate(string v) { mouseSensitivity = v; SaveControlsIni(); })); ctrlCount++; }
-                if (MatchesFilter(filter, "Invert Mouse Y controls.ini invert_y", "", ""))
-                { ctrlCard.Children.Add(MakeToggleRow("Invert Mouse Y (controls.ini)", mouseInvertY, delegate(bool b) { mouseInvertY = b; SaveControlsIni(); })); ctrlCount++; }
-                if (MatchesFilter(filter, "Invert Scroll Wheel controls.ini wheel_invert", "", ""))
-                { ctrlCard.Children.Add(MakeToggleRow("Invert Scroll Wheel (controls.ini)", wheelInvert, delegate(bool b) { wheelInvert = b; SaveControlsIni(); })); ctrlCount++; }
-                if (MatchesFilter(filter, "Vehicle Camera Auto-Center controls.ini vehicle_auto_center", "", ""))
-                { ctrlCard.Children.Add(MakeToggleRow("Vehicle Camera Auto-Center (controls.ini)", vehicleAutoCenter, delegate(bool b) { vehicleAutoCenter = b; SaveControlsIni(); })); ctrlCount++; }
+                if (MatchesFilter(filter, "Dynamic Weather Fix", "weather_fix settings.ini", ""))
+                {
+                    bool weatherOn = string.Equals(GetF10Value("weather_fix"), "on", StringComparison.OrdinalIgnoreCase);
+                    CheckBox wCb;
+                    inputCard.Children.Add(MakeTitledToggleRow(
+                        "Dynamic Weather Fix",
+                        "Enables dynamic weather and storm cycles (auto-backs up saves on first enable).",
+                        "settings.ini: weather_fix",
+                        weatherOn,
+                        delegate(bool b) { OnWeatherFixToggled(b); },
+                        out wCb));
+                    chkWeatherFix = wCb;
+                    inputCount++;
+                }
+                if (MatchesFilter(filter, "Skip Intro Videos", "-skipToIIS", ""))
+                {
+                    CheckBox sCb;
+                    inputCard.Children.Add(MakeTitledToggleRow(
+                        "Skip Intro Videos",
+                        "Jumps directly to the title screen without playing startup logos.",
+                        "Launch arg: -skipToIIS",
+                        skipIntro,
+                        delegate(bool b) { skipIntro = b; SaveLauncherConfig(); RefreshAll(); },
+                        out sCb));
+                    chkSettingsSkipIntro = sCb;
+                    inputCount++;
+                }
+                if (MatchesFilter(filter, "Input Mode Mouse Keyboard Controller", "LARP_CONTROLS", controlsMode))
+                {
+                    inputCard.Children.Add(MakeTitledComboRow(
+                        "Input Mode",
+                        "Automatically detect input devices or lock to Mouse & Keyboard / Controller.",
+                        "Env: LARP_CONTROLS",
+                        new object[] { new ComboChoice("auto", "Auto Detect"), new ComboChoice("mnk", "Mouse & Keyboard"), new ComboChoice("pad", "Controller") },
+                        controlsMode,
+                        delegate(string v) { controlsMode = v; SaveLauncherConfig(); }));
+                    inputCount++;
+                }
+                if (MatchesFilter(filter, "Button Prompts Icons", "LARP_PROMPTS", promptStyle))
+                {
+                    inputCard.Children.Add(MakeTitledComboRow(
+                        "Button Prompts",
+                        "Choose which controller or keyboard icons appear in-game.",
+                        "Env: LARP_PROMPTS",
+                        new object[] { new ComboChoice("auto", "Auto"), new ComboChoice("xbox", "Xbox"), new ComboChoice("playstation", "PlayStation"), new ComboChoice("keys", "Keyboard Keys") },
+                        promptStyle,
+                        delegate(string v) { promptStyle = v; SaveLauncherConfig(); }));
+                    inputCount++;
+                }
+                if (MatchesFilter(filter, "Mouse Sensitivity", "controls.ini sensitivity", mouseSensitivity))
+                {
+                    inputCard.Children.Add(MakeTitledComboRow(
+                        "Mouse Sensitivity",
+                        "Adjusts camera look speed synced with controls.ini.",
+                        "controls.ini: sensitivity",
+                        new object[] { "0.5", "0.75", "1.0", "1.25", "1.5", "2.0", "2.5", "3.0" },
+                        mouseSensitivity,
+                        delegate(string v) { mouseSensitivity = v; SaveControlsIni(); }));
+                    inputCount++;
+                }
+                if (MatchesFilter(filter, "Invert Mouse Y", "controls.ini invert_y", ""))
+                {
+                    inputCard.Children.Add(MakeTitledToggleRow(
+                        "Invert Mouse Y",
+                        "Reverses vertical mouse look direction.",
+                        "controls.ini: invert_y",
+                        mouseInvertY,
+                        delegate(bool b) { mouseInvertY = b; SaveControlsIni(); }));
+                    inputCount++;
+                }
+                if (MatchesFilter(filter, "Invert Scroll Wheel", "controls.ini wheel_invert", ""))
+                {
+                    inputCard.Children.Add(MakeTitledToggleRow(
+                        "Invert Scroll Wheel",
+                        "Reverses scroll wheel direction in menus and weapon wheels.",
+                        "controls.ini: wheel_invert",
+                        wheelInvert,
+                        delegate(bool b) { wheelInvert = b; SaveControlsIni(); }));
+                    inputCount++;
+                }
+                if (MatchesFilter(filter, "Vehicle Camera Auto-Center", "controls.ini vehicle_auto_center", ""))
+                {
+                    inputCard.Children.Add(MakeTitledToggleRow(
+                        "Vehicle Camera Auto-Center",
+                        "Automatically centers the camera behind vehicles while driving.",
+                        "controls.ini: vehicle_auto_center",
+                        vehicleAutoCenter,
+                        delegate(bool b) { vehicleAutoCenter = b; SaveControlsIni(); }));
+                    inputCount++;
+                }
                 if (!searching)
                 {
                     StackPanel ctrlBtns = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 12, 0, 0) };
                     Button btnEditCtrl = MakeButton("Open / Edit controls.ini", "BgInput", "FgPrimary", 175, 32, 12, false);
                     btnEditCtrl.Click += delegate { OpenControlsIni(); };
                     ctrlBtns.Children.Add(btnEditCtrl);
-                    ctrlCard.Children.Add(ctrlBtns);
+                    inputCard.Children.Add(ctrlBtns);
                 }
-                if (ctrlCount > 0) pnlSettingsContent.Children.Add(MakeCard(ctrlCard));
+                if (inputCount > 0) pnlSettingsContent.Children.Add(MakeCard(inputCard));
+
+                // ---- Card 3: Appearance ----
+                StackPanel appCard = new StackPanel();
+                appCard.Children.Add(MakeSectionLabel("APPEARANCE"));
+                int appCount = 0;
+                if (MatchesFilter(filter, "Theme Appearance Dark Light System", "theme_mode", themeMode))
+                {
+                    ComboBox themeCb;
+                    appCard.Children.Add(MakeTitledComboRow(
+                        "Theme",
+                        "Follows your Windows appearance automatically or locks Dark / Light mode.",
+                        "launcher.cfg: theme_mode",
+                        new object[]
+                        {
+                            new ComboChoice("System", "System (Follow Windows)"),
+                            new ComboChoice("Dark", "Dark (Obsidian Studio)"),
+                            new ComboChoice("Light", "Light (Alabaster Studio)")
+                        },
+                        themeMode,
+                        delegate(string v) { SetThemeMode(v); },
+                        out themeCb));
+                    cmbSettingsTheme = themeCb;
+                    appCount++;
+                }
+                if (appCount > 0) pnlSettingsContent.Children.Add(MakeCard(appCard));
+
+                // ---- Collapsible Card 4: Advanced Engine Tuning (Collapsed by default, auto-expands on search) ----
+                StackPanel advInner = new StackPanel();
+                int advCount = 0;
+
+                if (MatchesFilter(filter, "Dynamic VRAM Governor", "LARP_DYNAMIC_VRAM", dynamicVram))
+                {
+                    advInner.Children.Add(MakeTitledComboRow(
+                        "Dynamic VRAM Governor",
+                        "Auto enables dynamic VRAM management on <=10.5 GiB GPUs to prevent OOM crashes.",
+                        "Env: LARP_DYNAMIC_VRAM (Auto = unset, On = 1, Off = 0)",
+                        new object[]
+                        {
+                            new ComboChoice("Auto", "Auto (<=10.5 GB GPUs)"),
+                            new ComboChoice("On", "On (Always Enabled)"),
+                            new ComboChoice("Off", "Off (Disabled)")
+                        },
+                        dynamicVram,
+                        delegate(string v) { dynamicVram = v; SaveLauncherConfig(); RefreshAll(); }));
+                    advCount++;
+                }
+                if (MatchesFilter(filter, "Stream Budget", "--stream-budget", streamBudget))
+                {
+                    advInner.Children.Add(MakeTitledComboRow(
+                        "Stream Budget",
+                        "Overrides texture & world streaming memory budget in megabytes.",
+                        "Flag: --stream-budget",
+                        new object[] { "Auto", "2000", "2500", "3000", "4096" },
+                        streamBudget,
+                        delegate(string v) { streamBudget = v; SaveLauncherConfig(); }));
+                    advCount++;
+                }
+                if (MatchesFilter(filter, "Shader Compile Threads", "LARP_PRELOAD_THREADS LARP_PRELOAD_CPU", preloadThreads))
+                {
+                    advInner.Children.Add(MakeTitledComboRow(
+                        "Shader Compile Threads",
+                        "Controls CPU concurrency during shader precompilation and warmup.",
+                        "Env: LARP_PRELOAD_THREADS",
+                        (object[])PreloadThreadChoices,
+                        preloadThreads,
+                        delegate(string v) { preloadThreads = v; SaveLauncherConfig(); RefreshAll(); }));
+                    advCount++;
+                }
+                if (MatchesFilter(filter, "PSO Wait Limit", "LARP_PIPELINE_WAIT_MS", psoWait))
+                {
+                    advInner.Children.Add(MakeTitledComboRow(
+                        "PSO Wait Limit",
+                        "Maximum milliseconds to wait for a missing pipeline state before deferring.",
+                        "Env: LARP_PIPELINE_WAIT_MS",
+                        new object[] { new ComboChoice("1", "1 ms (Recommended)"), new ComboChoice("8", "8 ms"), new ComboChoice("0", "0 ms (Unset)") },
+                        psoWait,
+                        delegate(string v) { psoWait = v; SaveLauncherConfig(); RefreshAll(); }));
+                    advCount++;
+                }
+                if (MatchesFilter(filter, "Precompile Pipelines Before Menu", "LARP_PIPELINE_HOLD", ""))
+                {
+                    advInner.Children.Add(MakeTitledToggleRow(
+                        "Precompile Pipelines Before Menu",
+                        "Holds startup until queued pipelines finish compiling to reduce in-world stutter.",
+                        "Env: LARP_PIPELINE_HOLD=all",
+                        holdAll,
+                        delegate(bool b) { holdAll = b; SaveLauncherConfig(); }));
+                    advCount++;
+                }
+                if (MatchesFilter(filter, "Async Shader Compile", "LARP_COMPILE_ASYNC", ""))
+                {
+                    advInner.Children.Add(MakeTitledToggleRow(
+                        "Async Shader Compile",
+                        "Compiles newly encountered shaders on background threads during gameplay.",
+                        "Env: LARP_COMPILE_ASYNC",
+                        asyncCompile,
+                        delegate(bool b) { asyncCompile = b; SaveLauncherConfig(); }));
+                    advCount++;
+                }
+                if (MatchesFilter(filter, "Skip Empty Command Lists", "LARP_SKIP_EMPTY_LISTS", ""))
+                {
+                    advInner.Children.Add(MakeTitledToggleRow(
+                        "Skip Empty Command Lists",
+                        "Avoids submitting empty D3D12 command lists to reduce driver overhead.",
+                        "Env: LARP_SKIP_EMPTY_LISTS",
+                        skipEmpty,
+                        delegate(bool b) { skipEmpty = b; SaveLauncherConfig(); }));
+                    advCount++;
+                }
+                if (MatchesFilter(filter, "BVH Atomic Fences", "LARP_BVH_FENCES", bvhFences))
+                {
+                    advInner.Children.Add(MakeTitledComboRow(
+                        "BVH Atomic Fences",
+                        "Controls synchronization fences around ray-tracing acceleration structure builds.",
+                        "Env: LARP_BVH_FENCES",
+                        new object[] { new ComboChoice("Auto", "Auto"), new ComboChoice("0", "Off (0)"), new ComboChoice("1", "On (1)") },
+                        bvhFences,
+                        delegate(string v) { bvhFences = v; SaveLauncherConfig(); }));
+                    advCount++;
+                }
+                if (MatchesFilter(filter, "Startup Performance Overlay", "LARP_PERF_OVERLAY", ""))
+                {
+                    advInner.Children.Add(MakeTitledToggleRow(
+                        "Startup Performance Overlay",
+                        "Shows the built-in performance overlay automatically when the game starts.",
+                        "Env: LARP_PERF_OVERLAY",
+                        perfOverlay,
+                        delegate(bool b) { perfOverlay = b; SaveLauncherConfig(); }));
+                    advCount++;
+                }
+                if (MatchesFilter(filter, "GPU Crash Breadcrumbs DRED", "LARP_D3D12_DRED", ""))
+                {
+                    advInner.Children.Add(MakeTitledToggleRow(
+                        "GPU Crash Breadcrumbs (DRED)",
+                        "Records D3D12 device-removed diagnostics to help identify GPU faults.",
+                        "Env: LARP_D3D12_DRED",
+                        dredEnabled,
+                        delegate(bool b) { dredEnabled = b; SaveLauncherConfig(); }));
+                    advCount++;
+                }
+                if (MatchesFilter(filter, "Disable Title Watchdog 30s", "LARP_TITLE_WATCHDOG", ""))
+                {
+                    advInner.Children.Add(MakeTitledToggleRow(
+                        "Disable Title Watchdog",
+                        "Disables the 30-second stall watchdog during slow shader builds or debugging.",
+                        "Env: LARP_TITLE_WATCHDOG=0",
+                        disableWatchdog,
+                        delegate(bool b) { disableWatchdog = b; SaveLauncherConfig(); }));
+                    advCount++;
+                }
+                if (MatchesFilter(filter, "Silence Startup Advisor", "LARP_NO_ADVISOR", ""))
+                {
+                    advInner.Children.Add(MakeTitledToggleRow(
+                        "Silence Startup Advisor",
+                        "Suppresses non-critical startup configuration advisories in the console log.",
+                        "Env: LARP_NO_ADVISOR",
+                        silentAdvisor,
+                        delegate(bool b) { silentAdvisor = b; SaveLauncherConfig(); }));
+                    advCount++;
+                }
+
+                if (advCount > 0)
+                {
+                    Border advDiv = MakeDivider();
+                    advDiv.Margin = new Thickness(0, 12, 0, 10);
+                    advInner.Children.Add(advDiv);
+
+                    StackPanel advFooter = new StackPanel { Orientation = Orientation.Horizontal };
+                    Button btnResetAdv = MakeButton("Reset Advanced to Recommended", "BgInput", "FgPrimary", 222, 32, 12, false);
+                    btnResetAdv.ToolTip = "Resets all Advanced Engine Tuning options to safe hardware-aware defaults.";
+                    btnResetAdv.Click += delegate { ResetAdvancedToRecommended(); };
+                    advFooter.Children.Add(btnResetAdv);
+                    advInner.Children.Add(advFooter);
+
+                    bool shouldExpand = searching ? true : advancedExpanderOpen;
+                    Expander advExp = MakeCardExpander(
+                        "Advanced Engine Tuning",
+                        "Memory governor, shader compiler, and diagnostic overrides",
+                        advInner,
+                        shouldExpand,
+                        delegate(bool isExp)
+                        {
+                            if (!searching)
+                                advancedExpanderOpen = isExp;
+                        });
+                    pnlSettingsContent.Children.Add(advExp);
+                }
+
                 if (!searching) return;
             }
 
@@ -3012,20 +3741,81 @@ public class SanLauncherWindow : Window
             string fsrDetail;
             bool fsrReady;
             string fsrLabel = GetDetectedFsrLabel(out fsrReady, out fsrDetail);
-            if (lblPlayFsrBadge != null)
+            string upscalerChoice = GetF10Value("upscaler");
+
+            if (btnPlayPrimary != null)
             {
-                string upscalerChoice = GetF10Value("upscaler");
-                if (string.Equals(upscalerChoice, "off", StringComparison.OrdinalIgnoreCase))
+                btnPlayPrimary.Content = exeOk ? "Play GTA VI" : "Select Game Folder";
+                btnPlayPrimary.ToolTip = exeOk
+                    ? "Launch GTA VI via San AMD-Enhanced runtime"
+                    : "Game folder not configured yet \u2014 click to open Setup";
+            }
+
+            if (pnlPlayStatusPills != null)
+            {
+                pnlPlayStatusPills.Children.Clear();
+
+                string vramTag = detectedVramMb > 0
+                    ? (" (" + (detectedVramMb >= 1024
+                        ? (Math.Round(detectedVramMb / 1024.0, 1).ToString("0.#", CultureInfo.InvariantCulture) + " GB VRAM)")
+                        : (detectedVramMb.ToString(CultureInfo.InvariantCulture) + " MB VRAM)")))
+                    : "";
+                pnlPlayStatusPills.Children.Add(MakeStatusPill(
+                    GetShortGpuDisplayName(),
+                    "BgPill", "BorderSub", "FgPrimary",
+                    detectedGpuName + vramTag));
+
+                string upscalerPillText = string.Equals(upscalerChoice, "off", StringComparison.OrdinalIgnoreCase)
+                    ? "Upscaler Off"
+                    : (IsRdna4Gpu() && fsrReady && fsrLabel.IndexOf("FSR 4", StringComparison.OrdinalIgnoreCase) >= 0 ? "FSR 4" : "FSR 3.1");
+                string upscalerBg = string.Equals(upscalerChoice, "off", StringComparison.OrdinalIgnoreCase) ? "BgPill" : (fsrReady ? "OkSoft" : "WarnSoft");
+                string upscalerFg = string.Equals(upscalerChoice, "off", StringComparison.OrdinalIgnoreCase) ? "FgMuted" : (fsrReady ? "OkGreen" : "WarnAmber");
+                string upscalerBr = string.Equals(upscalerChoice, "off", StringComparison.OrdinalIgnoreCase) ? "BorderSub" : (fsrReady ? "OkGreen" : "WarnAmber");
+                pnlPlayStatusPills.Children.Add(MakeStatusPill(upscalerPillText, upscalerBg, upscalerBr, upscalerFg, fsrDetail));
+
+                if (IsRdna2Gpu())
                 {
-                    lblPlayFsrBadge.Text = fsrLabel + " (Off)";
-                    lblPlayFsrBadge.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
+                    pnlPlayStatusPills.Children.Add(MakeStatusPill(
+                        "RDNA 2 Safe Mode",
+                        "WarnSoft", "WarnAmber", "WarnAmber",
+                        "Active automatically for RX 6000 (RDNA 2): uses FSR 3.1 with LARP_HEAP_FIRST_LANE=1 and LARP_COMPILER_GUARD=1 for stability."));
                 }
-                else
+                else if (IsRdna3Gpu())
                 {
-                    lblPlayFsrBadge.Text = fsrLabel;
-                    lblPlayFsrBadge.SetResourceReference(TextBlock.ForegroundProperty, fsrReady ? "OkGreen" : "WarnAmber");
+                    pnlPlayStatusPills.Children.Add(MakeStatusPill(
+                        "RDNA 3 Safe FSR",
+                        "BgPill", "BorderSub", "FgSecondary",
+                        "Active automatically for RX 7000 (RDNA 3): defaults upscaler and frame generation to FSR 3.1."));
                 }
-                pillPlayFsrBadge.ToolTip = fsrDetail;
+
+                if (IsIntelGpu())
+                {
+                    pnlPlayStatusPills.Children.Add(MakeStatusPill(
+                        "Intel Arc Safe",
+                        "WarnSoft", "WarnAmber", "WarnAmber",
+                        "Active automatically for Intel GPUs: sets LARP_NATIVE_WAVE32=0 to prevent shader GRF register spilling."));
+                }
+
+                bool vramGovActive = string.Equals(dynamicVram, "On", StringComparison.OrdinalIgnoreCase) ||
+                    (string.Equals(dynamicVram, "Auto", StringComparison.OrdinalIgnoreCase) && detectedVramMb > 0 && detectedVramMb <= 10752);
+                if (vramGovActive)
+                {
+                    string vramTip = string.Equals(dynamicVram, "On", StringComparison.OrdinalIgnoreCase)
+                        ? "Dynamic VRAM Governor is forced On (LARP_DYNAMIC_VRAM=1)."
+                        : "Auto VRAM Governor will engage automatically because detected VRAM is <=10.5 GiB.";
+                    pnlPlayStatusPills.Children.Add(MakeStatusPill(
+                        "Auto VRAM Governor",
+                        "OkSoft", "OkGreen", "OkGreen",
+                        vramTip));
+                }
+            }
+
+            if (cardPlayUpdateBanner != null)
+            {
+                bool hasUpd = !string.IsNullOrEmpty(pendingUpdateUrl);
+                cardPlayUpdateBanner.Visibility = hasUpd ? Visibility.Visible : Visibility.Collapsed;
+                if (hasUpd && lblPlayUpdateBannerText != null && !string.IsNullOrEmpty(pendingUpdateVersion))
+                    lblPlayUpdateBannerText.Text = "San AMD-Enhanced v" + pendingUpdateVersion + " is available.";
             }
 
             bool ready = exeOk && larpOk && d3dOk && shadersOk;
@@ -3064,7 +3854,7 @@ public class SanLauncherWindow : Window
             SelectComboValue(cmbSetupThreads, preloadThreads);
 
             if (btnPlayWarmup != null)
-                btnPlayWarmup.Content = warmupRunning ? "Cancel Warmup" : "Warm Up Shaders & Pipelines";
+                btnPlayWarmup.Content = warmupRunning ? "Cancel Warmup" : "Shader Warmup";
             if (btnSetupWarmup != null)
                 btnSetupWarmup.Content = warmupRunning ? "Cancel Warmup" : "Warm Up Shaders & Pipelines";
 
@@ -3094,16 +3884,6 @@ public class SanLauncherWindow : Window
                     + "  \u2022  " + fsrDisplay
                     + "  \u2022  " + (hwRt ? "RT On" : "RT Off")
                     + (evenPacing ? "  \u2022  Even Pacing" : "");
-            }
-
-            if (lblPlayGpuName != null)
-            {
-                string vramPart = detectedVramMb > 0
-                    ? (" (" + (detectedVramMb >= 1024
-                        ? (Math.Round(detectedVramMb / 1024.0, 1).ToString("0.#", CultureInfo.InvariantCulture) + " GB VRAM)")
-                        : (detectedVramMb.ToString(CultureInfo.InvariantCulture) + " MB VRAM)")))
-                    : "";
-                lblPlayGpuName.Text = detectedGpuName + vramPart;
             }
 
             if (cmbSetupAdapter != null)
@@ -3169,6 +3949,12 @@ public class SanLauncherWindow : Window
                 chkAutoUpdates.IsChecked = autoCheckUpdates;
             if (chkPlaySkipIntro != null)
                 chkPlaySkipIntro.IsChecked = skipIntro;
+            if (chkSettingsSkipIntro != null)
+                chkSettingsSkipIntro.IsChecked = skipIntro;
+            if (cmbSettingsTheme != null)
+                SelectComboValue(cmbSettingsTheme, themeMode);
+            if (btnThemeToggle != null)
+                btnThemeToggle.Content = GetThemeButtonLabel();
             if (btnCheckUpdate != null)
                 btnCheckUpdate.IsEnabled = !updateCheckRunning && !updateInstallRunning;
             if (btnInstallUpdate != null)
@@ -3221,22 +4007,81 @@ public class SanLauncherWindow : Window
         }
     }
 
-    private void ApplyRdna4Preset()
+    private void ApplyRecommendedPreset()
     {
-        consoleMode = "series-x";
+        bool lowVram = (detectedVramMb > 0 && detectedVramMb <= 10240);
+        bool highVram = (detectedVramMb == 0 || detectedVramMb >= 12288);
+        bool ultraVram = (detectedVramMb >= 15360);
+        bool lowCores = (Environment.ProcessorCount <= 6);
+
+        string tierLabel;
+        string targetRes;
+        string targetFsrMode = "quality";
+
+        if (IsRdna4Gpu())
+        {
+            tierLabel = lowVram ? "RDNA 4 (Low-VRAM Safe)" : "RDNA 4";
+            consoleMode = lowVram ? "series-s" : "series-x";
+            hwRt = !lowVram;
+            targetRes = lowVram ? "2560x1440" : "3840x2160";
+            streamBudget = lowVram ? "2500" : "Auto";
+        }
+        else if (IsRdna3Gpu())
+        {
+            tierLabel = lowVram ? "RDNA 3 (Low-VRAM Safe)" : "RDNA 3";
+            consoleMode = lowVram ? "series-s" : "series-x";
+            hwRt = highVram;
+            targetRes = ultraVram ? "3840x2160" : (lowVram ? "1920x1080" : "2560x1440");
+            streamBudget = lowVram ? "2500" : "Auto";
+        }
+        else if (IsRdna2Gpu())
+        {
+            tierLabel = "RDNA 2 Safe";
+            consoleMode = highVram ? "series-x" : "series-s";
+            hwRt = highVram;
+            targetRes = highVram ? "2560x1440" : "1920x1080";
+            streamBudget = highVram ? "Auto" : "2500";
+        }
+        else if (IsIntelGpu())
+        {
+            tierLabel = "Intel Arc";
+            consoleMode = highVram ? "series-x" : "series-s";
+            hwRt = highVram;
+            targetRes = highVram ? "2560x1440" : "1920x1080";
+            streamBudget = highVram ? "Auto" : "2500";
+        }
+        else if (IsNvidiaGpu())
+        {
+            tierLabel = lowVram ? "NVIDIA (Low-VRAM Safe)" : "NVIDIA";
+            consoleMode = highVram ? "series-x" : "series-s";
+            hwRt = highVram;
+            targetRes = ultraVram ? "3840x2160" : (highVram ? "2560x1440" : "1920x1080");
+            streamBudget = highVram ? "Auto" : "2500";
+        }
+        else
+        {
+            tierLabel = lowVram ? "Low-VRAM Safe" : "Older GPU Safe";
+            consoleMode = "series-s";
+            hwRt = false;
+            targetRes = "1920x1080";
+            targetFsrMode = lowVram ? "balanced" : "quality";
+            streamBudget = "2500";
+        }
+
         fpsCap = "60";
         psoWait = "1";
-        hwRt = true;
         evenPacing = true;
         asyncCompile = true;
         holdAll = true;
         skipEmpty = true;
         bvhFences = "Auto";
-        dynamicVram = false;
+        dynamicVram = "Auto";
+        preloadThreads = lowCores ? "low" : "Auto";
 
-        f10Values["resolution"] = "3840x2160";
+        // Preserve user preferences: skipIntro, hdrEnabled, weather_fix, themeMode are NEVER touched.
+        f10Values["resolution"] = targetRes;
         f10Values["upscaler"] = "fsr";
-        f10Values["upscaler_mode"] = "quality";
+        f10Values["upscaler_mode"] = targetFsrMode;
         f10Values["taa"] = "0";
         f10Values["vrs_enabled"] = "on";
         f10Values["lod_scale"] = "1";
@@ -3248,7 +4093,39 @@ public class SanLauncherWindow : Window
         if (activeTab == "Settings")
             ShowSettingsCategory(activeSettingsGroup);
         RefreshAll();
-        SetStatusText(lblPlayFeedback, "Applied RDNA 4 preset: Series X, 60 FPS, 4K FSR Quality, RT On, Even Pacing, Async Compile.", "OkGreen");
+
+        string summary = "Applied " + tierLabel + " preset: "
+            + (consoleMode == "series-x" ? "Series X" : "Series S")
+            + ", 60 FPS, " + targetRes + " FSR " + (targetFsrMode == "balanced" ? "Balanced" : "Quality")
+            + ", " + (hwRt ? "RT On" : "RT Off")
+            + ", Auto VRAM Governor"
+            + (lowCores ? ", Low Compile Threads (<=6 cores)." : ".");
+        SetStatusText(lblPlayFeedback, summary, "OkGreen");
+    }
+
+    private void ResetAdvancedToRecommended()
+    {
+        bool lowVram = (detectedVramMb > 0 && detectedVramMb <= 10240);
+        bool lowCores = (Environment.ProcessorCount <= 6);
+
+        dynamicVram = "Auto";
+        streamBudget = lowVram ? "2500" : "Auto";
+        preloadThreads = lowCores ? "low" : "Auto";
+        psoWait = "1";
+        holdAll = true;
+        asyncCompile = true;
+        skipEmpty = true;
+        bvhFences = "Auto";
+        perfOverlay = false;
+        dredEnabled = true;
+        disableWatchdog = false;
+        silentAdvisor = false;
+
+        SaveLauncherConfig();
+        if (activeTab == "Settings")
+            ShowSettingsCategory(activeSettingsGroup);
+        RefreshAll();
+        SetStatusText(lblPlayFeedback, "Advanced engine tuning reset to hardware-aware recommended defaults.", "OkGreen");
     }
 
     // ==================== AUTO-DOWNLOAD MISSING DLLS ====================
@@ -3871,6 +4748,22 @@ public class SanLauncherWindow : Window
         return null;
     }
 
+    private static bool IsLarpProcessRunning()
+    {
+        try
+        {
+            Process[] larpProcs = Process.GetProcessesByName("larp");
+            bool running = (larpProcs != null && larpProcs.Length > 0);
+            if (larpProcs != null)
+            {
+                for (int i = 0; i < larpProcs.Length; i++)
+                    try { larpProcs[i].Dispose(); } catch { }
+            }
+            return running;
+        }
+        catch { return false; }
+    }
+
     private void InstallPendingUpdate()
     {
         if (updateInstallRunning || string.IsNullOrEmpty(pendingUpdateUrl)) return;
@@ -3880,19 +4773,7 @@ public class SanLauncherWindow : Window
                 "Update Blocked", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
-        bool larpRunning = false;
-        try
-        {
-            Process[] larpProcs = Process.GetProcessesByName("larp");
-            larpRunning = (larpProcs != null && larpProcs.Length > 0);
-            if (larpProcs != null)
-            {
-                for (int i = 0; i < larpProcs.Length; i++)
-                    try { larpProcs[i].Dispose(); } catch { }
-            }
-        }
-        catch { }
-        if (larpRunning)
+        if (IsLarpProcessRunning())
         {
             MessageBox.Show("An active game session (larp.exe) is currently running. Please close the game before installing an update.",
                 "Update Blocked", MessageBoxButton.OK, MessageBoxImage.Warning);
@@ -3945,18 +4826,30 @@ public class SanLauncherWindow : Window
                 }));
 
                 string actualSha256 = ComputeFileSha256Hex(dlPath);
-                string resolvedExpected = NormalizeSha256Hex(expectedSha256);
-                if (string.IsNullOrEmpty(resolvedExpected) && !string.IsNullOrEmpty(checksumsUrl))
+                string apiSha256 = NormalizeSha256Hex(expectedSha256);
+                string sumsSha256 = null;
+                if (!string.IsNullOrEmpty(checksumsUrl))
                 {
                     string sumsPath = System.IO.Path.Combine(tempWork, "SHA256SUMS.txt");
                     DownloadFileWithProgress(checksumsUrl, sumsPath, delegate(int pct) { });
                     string sumsText = File.ReadAllText(sumsPath, Encoding.UTF8);
-                    resolvedExpected = ParseSha256Sums(sumsText, assetName);
+                    sumsSha256 = ParseSha256Sums(sumsText, assetName);
+                    if (string.IsNullOrEmpty(sumsSha256))
+                        throw new Exception("SHA-256 verification failed: SHA256SUMS.txt did not contain a valid checksum for " + assetName + ".");
                 }
+                if (!string.IsNullOrEmpty(sumsSha256) && !string.IsNullOrEmpty(apiSha256) &&
+                    !string.Equals(sumsSha256, apiSha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new Exception("SHA-256 verification failed: SHA256SUMS.txt and GitHub release digest disagree for " + assetName + ".");
+                }
+                string resolvedExpected = !string.IsNullOrEmpty(sumsSha256) ? sumsSha256 : apiSha256;
                 if (string.IsNullOrEmpty(resolvedExpected))
                     throw new Exception("SHA-256 verification failed: no trusted checksum found for " + assetName + ".");
                 if (!string.Equals(actualSha256, resolvedExpected, StringComparison.OrdinalIgnoreCase))
                     throw new Exception("SHA-256 mismatch for " + assetName + " (expected " + resolvedExpected.Substring(0, 12) + "..., got " + actualSha256.Substring(0, 12) + "...).");
+
+                if (warmupRunning || IsLarpProcessRunning())
+                    throw new Exception("Update aborted: a game session or shader warmup started during download.");
 
                 if (isExe)
                 {
@@ -3964,6 +4857,15 @@ public class SanLauncherWindow : Window
                     {
                         try
                         {
+                            if (warmupRunning || IsLarpProcessRunning())
+                            {
+                                try { if (Directory.Exists(tempWork)) Directory.Delete(tempWork, true); } catch { }
+                                updateInstallRunning = false;
+                                if (pbAppUpdate != null) pbAppUpdate.Visibility = Visibility.Collapsed;
+                                SetStatusText(lblUpdateStatus, "Update aborted: a game session or shader warmup is running.", "WarnAmber");
+                                RefreshAll();
+                                return;
+                            }
                             SetStatusText(lblUpdateStatus, hasUninstaller ? "Launching silent installer..." : "Launching interactive installer...", "OkGreen");
                             ProcessStartInfo psi = new ProcessStartInfo();
                             psi.FileName = dlPath;
@@ -3976,6 +4878,7 @@ public class SanLauncherWindow : Window
                         }
                         catch (Exception ex)
                         {
+                            try { if (Directory.Exists(tempWork)) Directory.Delete(tempWork, true); } catch { }
                             updateInstallRunning = false;
                             if (pbAppUpdate != null) pbAppUpdate.Visibility = Visibility.Collapsed;
                             SetStatusText(lblUpdateStatus, "Could not start installer: " + ex.Message, "ErrRed");
@@ -4009,11 +4912,24 @@ public class SanLauncherWindow : Window
                     if (!File.Exists(System.IO.Path.Combine(srcRoot, "SanLauncher.exe")))
                         throw new Exception("Portable archive does not contain SanLauncher.exe.");
 
+                    if (warmupRunning || IsLarpProcessRunning())
+                        throw new Exception("Update aborted: a game session or shader warmup started during extraction.");
+
                     string psScript = LaunchPortableUpdateScript(srcRoot, tempWork);
                     Dispatcher.BeginInvoke(new Action(delegate
                     {
                         try
                         {
+                            if (warmupRunning || IsLarpProcessRunning())
+                            {
+                                try { if (File.Exists(psScript)) File.Delete(psScript); } catch { }
+                                try { if (Directory.Exists(tempWork)) Directory.Delete(tempWork, true); } catch { }
+                                updateInstallRunning = false;
+                                if (pbAppUpdate != null) pbAppUpdate.Visibility = Visibility.Collapsed;
+                                SetStatusText(lblUpdateStatus, "Update aborted: a game session or shader warmup is running.", "WarnAmber");
+                                RefreshAll();
+                                return;
+                            }
                             ProcessStartInfo psi = new ProcessStartInfo();
                             psi.FileName = "powershell.exe";
                             psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + psScript + "\"";
@@ -4026,6 +4942,8 @@ public class SanLauncherWindow : Window
                         }
                         catch (Exception ex)
                         {
+                            try { if (File.Exists(psScript)) File.Delete(psScript); } catch { }
+                            try { if (Directory.Exists(tempWork)) Directory.Delete(tempWork, true); } catch { }
                             updateInstallRunning = false;
                             if (pbAppUpdate != null) pbAppUpdate.Visibility = Visibility.Collapsed;
                             SetStatusText(lblUpdateStatus, "Updater handoff failed: " + ex.Message, "ErrRed");
@@ -4108,6 +5026,12 @@ public class SanLauncherWindow : Window
     // ==================== SHADER & PIPELINE WARMUP WITH SMOOTHED ETA ====================
     private void ToggleShaderWarmup()
     {
+        if (updateInstallRunning)
+        {
+            SetStatusText(lblPlayFeedback, "An update is currently being installed. Please wait until it finishes.", "WarnAmber");
+            SetStatusText(lblSetupFeedback, "An update is currently being installed. Please wait until it finishes.", "WarnAmber");
+            return;
+        }
         if (warmupRunning)
         {
             StopWarmupIfRunning();
@@ -4194,8 +5118,6 @@ public class SanLauncherWindow : Window
         psi.RedirectStandardError = true;
 
         psi.EnvironmentVariables["LARP_PIPELINE_HOLD"] = "all";
-        if (!psi.EnvironmentVariables.ContainsKey("LARP_KEPT_MIPS_MB") || string.IsNullOrEmpty(psi.EnvironmentVariables["LARP_KEPT_MIPS_MB"]))
-            psi.EnvironmentVariables["LARP_KEPT_MIPS_MB"] = "512";
         if (preloadThreads != "Auto")
             psi.EnvironmentVariables["LARP_PRELOAD_THREADS"] = preloadThreads;
         psi.EnvironmentVariables["LARP_COMPILE_ASYNC"] = asyncCompile ? "1" : "0";
@@ -4203,8 +5125,12 @@ public class SanLauncherWindow : Window
         psi.EnvironmentVariables["LARP_EVEN_PACING"] = evenPacing ? "1" : "0";
         psi.EnvironmentVariables["LARP_DISPLAY_MODE"] = "windowed";
         psi.EnvironmentVariables["LARP_HW_RT"] = hwRt ? "1" : "0";
+        if (bvhFences == "Auto") psi.EnvironmentVariables.Remove("LARP_BVH_FENCES");
+        else psi.EnvironmentVariables["LARP_BVH_FENCES"] = bvhFences;
         if (dredEnabled) psi.EnvironmentVariables["LARP_D3D12_DRED"] = "1";
         else psi.EnvironmentVariables.Remove("LARP_D3D12_DRED");
+        if (disableWatchdog) psi.EnvironmentVariables["LARP_TITLE_WATCHDOG"] = "0";
+        else psi.EnvironmentVariables.Remove("LARP_TITLE_WATCHDOG");
         ApplyAmdGpuGuardrails(psi);
         if (string.IsNullOrEmpty(selectedAdapter) || string.Equals(selectedAdapter, "Auto", StringComparison.OrdinalIgnoreCase))
             psi.EnvironmentVariables.Remove("LARP_ADAPTER");
@@ -4560,6 +5486,11 @@ public class SanLauncherWindow : Window
     // ==================== LAUNCH GAME ====================
     private void LaunchGame()
     {
+        if (updateInstallRunning)
+        {
+            SetStatusText(lblPlayFeedback, "An update is currently being installed. Please wait until it finishes.", "WarnAmber");
+            return;
+        }
         string binDir = System.IO.Path.Combine(baseDir, "bin");
         string larpExe = System.IO.Path.Combine(binDir, "larp.exe");
         string shaderDir = System.IO.Path.Combine(binDir, "shader-replace");
@@ -4655,7 +5586,12 @@ public class SanLauncherWindow : Window
         psi.EnvironmentVariables["LARP_EVEN_PACING"] = evenPacing ? "1" : "0";
         psi.EnvironmentVariables["LARP_COMPILE_ASYNC"] = asyncCompile ? "1" : "0";
         psi.EnvironmentVariables["LARP_SKIP_EMPTY_LISTS"] = skipEmpty ? "1" : "0";
-        psi.EnvironmentVariables["LARP_DYNAMIC_VRAM"] = dynamicVram ? "1" : "0";
+        if (string.Equals(dynamicVram, "On", StringComparison.OrdinalIgnoreCase))
+            psi.EnvironmentVariables["LARP_DYNAMIC_VRAM"] = "1";
+        else if (string.Equals(dynamicVram, "Off", StringComparison.OrdinalIgnoreCase))
+            psi.EnvironmentVariables["LARP_DYNAMIC_VRAM"] = "0";
+        else
+            psi.EnvironmentVariables.Remove("LARP_DYNAMIC_VRAM");
         psi.EnvironmentVariables["LARP_PERF_OVERLAY"] = perfOverlay ? "1" : "0";
 
         psi.EnvironmentVariables["LARP_PIPELINE_HOLD"] = holdAll ? "all" : "drawn";
@@ -4824,8 +5760,7 @@ public class SanLauncherWindow : Window
         consoleMode = "series-s";
         hwRt = false;
         streamBudget = "2500";
-        if (detectedVramMb > 0 && detectedVramMb <= 10240)
-            dynamicVram = true;
+        dynamicVram = (detectedVramMb > 0 && detectedVramMb <= 10752) ? "On" : "Auto";
         SaveLauncherConfig();
         RefreshAll();
         if (activeTab == "Settings")
@@ -5448,7 +6383,7 @@ public class SanLauncherWindow : Window
         }
         else if (!string.IsNullOrEmpty(stallTail) || combined.Contains("watchdog"))
         {
-            summary = "Game Frame Stall or Title Watchdog Timeout.\nShader compilation or background streaming stalled frame start. Lower Shader Compile Threads in Setup or enable 'Disable 30s Title Watchdog' in Settings.";
+            summary = "Game Frame Stall or Title Watchdog Timeout.\nShader compilation or background streaming stalled frame start. Lower Shader Compile Threads in Setup or enable 'Disable Title Watchdog' in Settings.";
         }
         else if (exitCode != 0)
         {
@@ -5484,6 +6419,7 @@ public class SanLauncherWindow : Window
         dlg.Resources = Resources;
         dlg.SetResourceReference(BackgroundProperty, "BgApp");
         dlg.SetResourceReference(ForegroundProperty, "FgPrimary");
+        dlg.SourceInitialized += delegate { ApplyTitleBarThemeToWindow(dlg); };
 
         Grid root = new Grid { Margin = new Thickness(18) };
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -6032,7 +6968,8 @@ public class SanLauncherWindow : Window
         try
         {
             File.WriteAllLines(cfgPath, new string[] {
-                "dark_mode=" + (darkMode ? "1" : "0"),
+                "theme_mode=" + themeMode,
+                "dark_mode=" + (IsEffectiveDarkMode() ? "1" : "0"),
                 "game_dir=" + gameDir,
                 "game_exe=" + gameExe,
                 "adapter=" + selectedAdapter,
@@ -6051,7 +6988,7 @@ public class SanLauncherWindow : Window
                 "async_compile=" + (asyncCompile ? "1" : "0"),
                 "hold_all=" + (holdAll ? "1" : "0"),
                 "skip_empty=" + (skipEmpty ? "1" : "0"),
-                "dynamic_vram=" + (dynamicVram ? "1" : "0"),
+                "dynamic_vram=" + dynamicVram,
                 "perf_overlay=" + (perfOverlay ? "1" : "0"),
                 "dred=" + (dredEnabled ? "1" : "0"),
                 "disable_watchdog=" + (disableWatchdog ? "1" : "0"),
@@ -6070,13 +7007,27 @@ public class SanLauncherWindow : Window
         if (!File.Exists(cfgPath)) return;
         try
         {
+            bool hasThemeMode = false;
+            bool hasLegacyDark = false;
+            bool legacyDark = true;
+
             foreach (string raw in File.ReadAllLines(cfgPath, Encoding.UTF8))
             {
                 int idx = raw.IndexOf('=');
                 if (idx <= 0) continue;
                 string k = raw.Substring(0, idx).Trim();
                 string v = raw.Substring(idx + 1).Trim();
-                if (k == "dark_mode") darkMode = (v == "1");
+                if (k == "theme_mode")
+                {
+                    if (string.Equals(v, "Dark", StringComparison.OrdinalIgnoreCase)) { themeMode = "Dark"; hasThemeMode = true; }
+                    else if (string.Equals(v, "Light", StringComparison.OrdinalIgnoreCase)) { themeMode = "Light"; hasThemeMode = true; }
+                    else if (string.Equals(v, "System", StringComparison.OrdinalIgnoreCase)) { themeMode = "System"; hasThemeMode = true; }
+                }
+                else if (k == "dark_mode")
+                {
+                    legacyDark = (v == "1");
+                    hasLegacyDark = true;
+                }
                 else if (k == "game_dir") gameDir = v;
                 else if (k == "game_exe") gameExe = v;
                 else if (k == "adapter" && !string.IsNullOrEmpty(v)) selectedAdapter = v;
@@ -6099,7 +7050,15 @@ public class SanLauncherWindow : Window
                 else if (k == "async_compile") asyncCompile = (v == "1");
                 else if (k == "hold_all") holdAll = (v == "1");
                 else if (k == "skip_empty") skipEmpty = (v == "1");
-                else if (k == "dynamic_vram") dynamicVram = (v == "1");
+                else if (k == "dynamic_vram")
+                {
+                    if (v == "1" || string.Equals(v, "on", StringComparison.OrdinalIgnoreCase))
+                        dynamicVram = "On";
+                    else if (string.Equals(v, "off", StringComparison.OrdinalIgnoreCase))
+                        dynamicVram = "Off";
+                    else
+                        dynamicVram = "Auto";
+                }
                 else if (k == "perf_overlay") perfOverlay = (v == "1");
                 else if (k == "dred") dredEnabled = (v != "0");
                 else if (k == "disable_watchdog") disableWatchdog = (v == "1");
@@ -6109,15 +7068,237 @@ public class SanLauncherWindow : Window
                 else if (k == "hw_guardrail_warned") hardwareGuardrailWarned = (v == "1");
                 else if (k == "weather_fix_save_backed_up") weatherFixSaveBackedUp = (v == "1");
             }
+
+            if (!hasThemeMode && hasLegacyDark)
+                themeMode = legacyDark ? "Dark" : "Light";
         }
         catch { }
     }
 
     // ==================== STYLED UI BUILDERS ====================
-    private UIElement MakeComboRow(string label, object[] items, string selected, Action<string> onChange)
+    private Border MakeDivider()
+    {
+        Border d = new Border { Height = 1, SnapsToDevicePixels = true };
+        d.SetResourceReference(Border.BackgroundProperty, "Divider");
+        return d;
+    }
+
+    private TextBlock MakeFieldLabel(string text)
+    {
+        TextBlock t = new TextBlock { Text = text, FontSize = 11.5, FontWeight = FontWeights.SemiBold };
+        t.SetResourceReference(TextBlock.ForegroundProperty, "FgSecondary");
+        return t;
+    }
+
+    private Border MakeStatusPill(string text, string bgRes, string borderRes, string fgRes, string tooltip)
+    {
+        Border pill = new Border
+        {
+            CornerRadius = new CornerRadius(12),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(11, 4, 11, 4),
+            Margin = new Thickness(0, 0, 8, 6),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        pill.SetResourceReference(Border.BackgroundProperty, bgRes);
+        pill.SetResourceReference(Border.BorderBrushProperty, borderRes);
+        if (!string.IsNullOrEmpty(tooltip))
+        {
+            pill.ToolTip = tooltip;
+            ToolTipService.SetInitialShowDelay(pill, 150);
+        }
+        TextBlock tb = new TextBlock { Text = text, FontSize = 11.5, FontWeight = FontWeights.SemiBold };
+        tb.SetResourceReference(TextBlock.ForegroundProperty, fgRes);
+        pill.Child = tb;
+        return pill;
+    }
+
+    private UIElement MakeTitledComboRow(string title, string subtitle, string tooltip, object[] items, string selected, Action<string> onChange)
     {
         ComboBox unused;
-        return MakeComboRow(label, items, selected, onChange, out unused);
+        return MakeTitledComboRow(title, subtitle, tooltip, items, selected, onChange, out unused);
+    }
+
+    private UIElement MakeTitledComboRow(string title, string subtitle, string tooltip, object[] items, string selected, Action<string> onChange, out ComboBox combo)
+    {
+        Grid g = new Grid { Margin = new Thickness(0, 10, 0, 2) };
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(225) });
+        if (!string.IsNullOrEmpty(tooltip))
+        {
+            g.ToolTip = tooltip;
+            ToolTipService.SetInitialShowDelay(g, 180);
+        }
+
+        StackPanel textCol = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 14, 0) };
+        TextBlock tbTitle = new TextBlock { Text = title, FontSize = 13, FontWeight = FontWeights.Medium, TextWrapping = TextWrapping.Wrap };
+        tbTitle.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
+        textCol.Children.Add(tbTitle);
+        if (!string.IsNullOrEmpty(subtitle))
+        {
+            TextBlock tbSub = new TextBlock { Text = subtitle, FontSize = 11.5, Margin = new Thickness(0, 2, 0, 0), TextWrapping = TextWrapping.Wrap };
+            tbSub.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
+            textCol.Children.Add(tbSub);
+        }
+        g.Children.Add(textCol);
+
+        ComboBox cb = MakeCombo(items);
+        cb.VerticalAlignment = VerticalAlignment.Center;
+        SelectComboValue(cb, selected);
+        cb.SelectionChanged += delegate
+        {
+            if (suppressSync || cb.SelectedItem == null) return;
+            onChange(GetComboRawValue(cb));
+        };
+        Grid.SetColumn(cb, 1);
+        g.Children.Add(cb);
+        combo = cb;
+        return g;
+    }
+
+    private UIElement MakeTitledToggleRow(string title, string subtitle, string tooltip, bool initial, Action<bool> onChange)
+    {
+        CheckBox unused;
+        return MakeTitledToggleRow(title, subtitle, tooltip, initial, onChange, out unused);
+    }
+
+    private UIElement MakeTitledToggleRow(string title, string subtitle, string tooltip, bool initial, Action<bool> onChange, out CheckBox checkBox)
+    {
+        Grid g = new Grid { Margin = new Thickness(0, 10, 0, 2) };
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(56) });
+        if (!string.IsNullOrEmpty(tooltip))
+        {
+            g.ToolTip = tooltip;
+            ToolTipService.SetInitialShowDelay(g, 180);
+        }
+
+        StackPanel textCol = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 14, 0) };
+        TextBlock tbTitle = new TextBlock { Text = title, FontSize = 13, FontWeight = FontWeights.Medium, TextWrapping = TextWrapping.Wrap };
+        tbTitle.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
+        textCol.Children.Add(tbTitle);
+        if (!string.IsNullOrEmpty(subtitle))
+        {
+            TextBlock tbSub = new TextBlock { Text = subtitle, FontSize = 11.5, Margin = new Thickness(0, 2, 0, 0), TextWrapping = TextWrapping.Wrap };
+            tbSub.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
+            textCol.Children.Add(tbSub);
+        }
+        g.Children.Add(textCol);
+
+        CheckBox cb = MakeSwitch(initial);
+        cb.HorizontalAlignment = HorizontalAlignment.Right;
+        cb.VerticalAlignment = VerticalAlignment.Center;
+        cb.Checked += delegate { if (!suppressSync) onChange(true); };
+        cb.Unchecked += delegate { if (!suppressSync) onChange(false); };
+        g.Children.Add(cb);
+        Grid.SetColumn(cb, 1);
+        checkBox = cb;
+        return g;
+    }
+
+    private Expander MakeCardExpander(string title, string subtitle, UIElement content, bool initialExpanded, Action<bool> onExpandedChanged)
+    {
+        ControlTemplate toggleTpl = new ControlTemplate(typeof(ToggleButton));
+        FrameworkElementFactory headerBd = new FrameworkElementFactory(typeof(Border));
+        headerBd.Name = "ExpHeaderBd";
+        headerBd.SetValue(Border.BackgroundProperty, Brushes.Transparent);
+        headerBd.SetValue(Border.CornerRadiusProperty, new CornerRadius(10));
+        headerBd.SetValue(Border.PaddingProperty, new Thickness(2, 2, 2, 2));
+
+        FrameworkElementFactory headerGrid = new FrameworkElementFactory(typeof(Grid));
+        FrameworkElementFactory c0 = new FrameworkElementFactory(typeof(ColumnDefinition));
+        c0.SetValue(ColumnDefinition.WidthProperty, new GridLength(1, GridUnitType.Star));
+        FrameworkElementFactory c1 = new FrameworkElementFactory(typeof(ColumnDefinition));
+        c1.SetValue(ColumnDefinition.WidthProperty, GridLength.Auto);
+        headerGrid.AppendChild(c0);
+        headerGrid.AppendChild(c1);
+
+        FrameworkElementFactory cp = new FrameworkElementFactory(typeof(ContentPresenter));
+        cp.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        headerGrid.AppendChild(cp);
+
+        FrameworkElementFactory chev = new FrameworkElementFactory(typeof(System.Windows.Shapes.Path));
+        chev.Name = "ExpChevron";
+        chev.SetValue(System.Windows.Shapes.Path.DataProperty, Geometry.Parse("M 0,0 L 5,5 L 10,0"));
+        chev.SetValue(Shape.StrokeThicknessProperty, 1.8);
+        chev.SetValue(Shape.StrokeStartLineCapProperty, PenLineCap.Round);
+        chev.SetValue(Shape.StrokeEndLineCapProperty, PenLineCap.Round);
+        chev.SetResourceReference(Shape.StrokeProperty, "FgMuted");
+        chev.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        chev.SetValue(FrameworkElement.MarginProperty, new Thickness(12, 0, 4, 0));
+        chev.SetValue(Grid.ColumnProperty, 1);
+        headerGrid.AppendChild(chev);
+
+        headerBd.AppendChild(headerGrid);
+        toggleTpl.VisualTree = headerBd;
+
+        Trigger tHov = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+        tHov.Setters.Add(new Setter(Shape.StrokeProperty, DynRes("FgPrimary"), "ExpChevron"));
+        toggleTpl.Triggers.Add(tHov);
+
+        Trigger tExp = new Trigger { Property = ToggleButton.IsCheckedProperty, Value = true };
+        tExp.Setters.Add(new Setter(System.Windows.Shapes.Path.DataProperty, Geometry.Parse("M 0,5 L 5,0 L 10,5"), "ExpChevron"));
+        tExp.Setters.Add(new Setter(Shape.StrokeProperty, DynRes("Accent"), "ExpChevron"));
+        toggleTpl.Triggers.Add(tExp);
+
+        ControlTemplate expTpl = new ControlTemplate(typeof(Expander));
+        FrameworkElementFactory outerBd = new FrameworkElementFactory(typeof(Border));
+        outerBd.SetValue(Border.CornerRadiusProperty, new CornerRadius(12));
+        outerBd.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+        outerBd.SetValue(Border.PaddingProperty, new Thickness(18, 15, 18, 15));
+        outerBd.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 0, 0, 12));
+        outerBd.SetResourceReference(Border.BackgroundProperty, "BgCard");
+        outerBd.SetResourceReference(Border.BorderBrushProperty, "BorderSub");
+
+        FrameworkElementFactory stack = new FrameworkElementFactory(typeof(StackPanel));
+        FrameworkElementFactory headerBtn = new FrameworkElementFactory(typeof(ToggleButton));
+        headerBtn.Name = "HeaderSite";
+        headerBtn.SetValue(Control.TemplateProperty, toggleTpl);
+        headerBtn.SetValue(FrameworkElement.CursorProperty, Cursors.Hand);
+        headerBtn.SetValue(FrameworkElement.FocusVisualStyleProperty, null);
+        headerBtn.SetValue(ContentControl.ContentProperty, new TemplateBindingExtension(HeaderedContentControl.HeaderProperty));
+        headerBtn.SetBinding(ToggleButton.IsCheckedProperty, new Binding("IsExpanded")
+        {
+            Mode = BindingMode.TwoWay,
+            RelativeSource = new RelativeSource(RelativeSourceMode.TemplatedParent)
+        });
+        stack.AppendChild(headerBtn);
+
+        FrameworkElementFactory contentHost = new FrameworkElementFactory(typeof(ContentPresenter));
+        contentHost.Name = "ExpandSite";
+        contentHost.SetValue(UIElement.VisibilityProperty, Visibility.Collapsed);
+        contentHost.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 8, 0, 0));
+        stack.AppendChild(contentHost);
+
+        outerBd.AppendChild(stack);
+        expTpl.VisualTree = outerBd;
+
+        Trigger expShow = new Trigger { Property = Expander.IsExpandedProperty, Value = true };
+        expShow.Setters.Add(new Setter(UIElement.VisibilityProperty, Visibility.Visible, "ExpandSite"));
+        expTpl.Triggers.Add(expShow);
+
+        StackPanel hdrContent = new StackPanel();
+        TextBlock tTitle = new TextBlock { Text = title, FontSize = 13.5, FontWeight = FontWeights.SemiBold };
+        tTitle.SetResourceReference(TextBlock.ForegroundProperty, "FgPrimary");
+        hdrContent.Children.Add(tTitle);
+        if (!string.IsNullOrEmpty(subtitle))
+        {
+            TextBlock tSub = new TextBlock { Text = subtitle, FontSize = 11.5, Margin = new Thickness(0, 2, 0, 0), TextWrapping = TextWrapping.Wrap };
+            tSub.SetResourceReference(TextBlock.ForegroundProperty, "FgMuted");
+            hdrContent.Children.Add(tSub);
+        }
+
+        Expander exp = new Expander
+        {
+            Header = hdrContent,
+            Content = content,
+            IsExpanded = initialExpanded,
+            Template = expTpl,
+            FocusVisualStyle = null
+        };
+        exp.Expanded += delegate { if (onExpandedChanged != null) onExpandedChanged(true); };
+        exp.Collapsed += delegate { if (onExpandedChanged != null) onExpandedChanged(false); };
+        return exp;
     }
 
     private UIElement MakeComboRow(string label, object[] items, string selected, Action<string> onChange, out ComboBox combo)
@@ -6141,12 +7322,6 @@ public class SanLauncherWindow : Window
         g.Children.Add(cb);
         combo = cb;
         return g;
-    }
-
-    private UIElement MakeToggleRow(string label, bool initial, Action<bool> onChange)
-    {
-        CheckBox unused;
-        return MakeToggleRow(label, initial, onChange, out unused);
     }
 
     private UIElement MakeToggleRow(string label, bool initial, Action<bool> onChange, out CheckBox checkBox)
@@ -6251,7 +7426,7 @@ public class SanLauncherWindow : Window
         ControlTemplate toggleTpl = new ControlTemplate(typeof(ToggleButton));
         FrameworkElementFactory tBd = new FrameworkElementFactory(typeof(Border));
         tBd.Name = "ComboBd";
-        tBd.SetValue(Border.CornerRadiusProperty, new CornerRadius(6));
+        tBd.SetValue(Border.CornerRadiusProperty, new CornerRadius(8));
         tBd.SetValue(Border.BorderThicknessProperty, new Thickness(1));
         tBd.SetResourceReference(Border.BackgroundProperty, "BgInput");
         tBd.SetResourceReference(Border.BorderBrushProperty, "BorderSub");
@@ -6512,10 +7687,18 @@ public class SanLauncherWindow : Window
         Border b = new Border
         {
             BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(10),
-            Padding = new Thickness(18, 15, 18, 15),
+            CornerRadius = new CornerRadius(12),
+            Padding = new Thickness(18, 16, 18, 16),
             Margin = new Thickness(0, 0, 0, 12),
-            Child = child
+            Child = child,
+            Effect = new System.Windows.Media.Effects.DropShadowEffect
+            {
+                Color = Colors.Black,
+                BlurRadius = 14,
+                ShadowDepth = 2,
+                Direction = 270,
+                Opacity = 0.08
+            }
         };
         b.SetResourceReference(Border.BackgroundProperty, "BgCard");
         b.SetResourceReference(Border.BorderBrushProperty, "BorderSub");
@@ -6527,7 +7710,7 @@ public class SanLauncherWindow : Window
         ControlTemplate tpl = new ControlTemplate(typeof(Button));
         FrameworkElementFactory bd = new FrameworkElementFactory(typeof(Border));
         bd.Name = "BtnBorder";
-        bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(7));
+        bd.SetValue(Border.CornerRadiusProperty, new CornerRadius(8));
         bd.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
         bd.SetValue(Border.BorderBrushProperty, new TemplateBindingExtension(Control.BorderBrushProperty));
         bd.SetValue(Border.BorderThicknessProperty, new TemplateBindingExtension(Control.BorderThicknessProperty));

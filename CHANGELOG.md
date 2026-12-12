@@ -1,7 +1,28 @@
 # Changelog
 
-Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
+Changes of this fork (`san7712/San-AMD-Enhanced`, upstream `llama-spec/larp-amd-enhanced` / `iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [1.1.0] - 2026-12-12
+
+### Added
+- **Fat LTO + PGO `x86-64-v3` Runtime Build:** Compiled `larp.exe` with Fat LTO, Profile-Guided Optimization (PGO), and `x86-64-v3` (AVX2/FMA/BMI2) codegen for higher 1% lows and lower CPU frame times.
+- **Wave 1–4A CPU Optimizations & AVX2/BMI2 BCPack Decoder:** Broad host-side hot-path reductions across command-list recording, view mirroring, copy batching, release-held reaping, and SIMD-accelerated BCPack texture decompression.
+- **Dynamic VRAM Governor (Stages 1–2):** Automatic VRAM pressure shedding (`LARP_DYNAMIC_VRAM`) with dynamic `LARP_KEPT_MIPS_MB` ceilings (`128..256 MiB` on `<11 GiB` VRAM, `128..512 MiB` on `>=11 GiB` VRAM) and reaper byte-budget accounting fixes.
+- **Ray Tracing Toggle (`LARP_HW_RT`):** Direct Play-tab and environment switch to enable or disable hardware ray tracing cleanly.
+- **Skip Intro Videos (`-skipToIIS`):** One-click toggle in Play and Settings to bypass opening intro sequences.
+- **Fail-Closed SHA-256 Auto-Updater:** In-app GitHub Releases updater that cross-checks `SHA256SUMS.txt` and release asset digests (failing closed on mismatch), blocks launches/warmups during install, and re-verifies no active `larp.exe` or warmup session before handoff.
+- **Flagship Dark/Light UI Overhaul & Multi-GPU Presets:** Redesigned `SanLauncher.exe` with `System / Dark / Light` themes + native Windows 10/11 titlebar sync, `Play GTA VI` hero layout, `Apply Recommended` multi-GPU auto-presets (RDNA 4 / RDNA 3 / RDNA 2 / Intel Arc / NVIDIA), collapsible `Advanced Engine Tuning`, `Smart Crash Log Reader`, and in-game HDR10 calibration guidance.
+- **Intel Arc Guardrail:** Automatically sets `LARP_NATIVE_WAVE32=0` on Intel Arc GPUs to prevent shader GRF register spilling.
+- **Bespoke Obsidian-Crimson Multi-Res Icon:** Embedded multi-resolution `app.ico` across `SanLauncher.exe` and `Setup.exe` with proper `1.1.0.0` assembly version metadata.
+
+### Changed
+- **Even Frame Pacing Default ON:** `LARP_EVEN_PACING` now defaults to `1` for steadier frame delivery and smoother FSR Frame Generation pacing.
+- **Shader Warmup Parity:** `ToggleShaderWarmup()` now forwards `LARP_BVH_FENCES` and `LARP_TITLE_WATCHDOG` identically to `LaunchGame()` so shader cache keys never mismatch.
+
+### Fixed
+- **Order #3 AMD Hang Fix:** Resolved AMD GPU hang/device-removed stability regression under Windows D3D12.
+- **Reaper Byte-Budget Accounting:** Fixed VRAM reaper byte-budget tracking under sustained streaming pressure.
 
 ## [2026.12.06-amd-4.3-test1] – 2026-12-06 (pre-release)
 

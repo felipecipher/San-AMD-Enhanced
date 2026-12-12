@@ -5,3 +5,6 @@
 *.log
 /shader-dump
 /HANDOFF.md
+/launcher/launcher.cfg
+/launcher/data/
+/launcher/app-icon-256.png
