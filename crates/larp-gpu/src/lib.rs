@@ -60,9 +60,11 @@ pub mod fsr;
 mod fsrfg;
 mod xefg;
 pub mod capture;
+mod card_pool;
 pub mod console;
 pub mod antilag;
 pub mod copyback;
+mod copyslab;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
 #[cfg(feature = "diagnostics")]

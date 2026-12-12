@@ -1010,6 +1010,8 @@ fn sweep() {
     });
     crate::shadow::let_go_idle();
     crate::rt::prune_live();
+    crate::card_pool::trim(2);
+    crate::copyslab::warm();
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -7577,7 +7579,6 @@ impl Host {
                     offset: send.offset,
                     at: 0,
                     len: send.len,
-                    upload_guard: None,
                 });
             }
             if let Some((ref queued, ref buffer)) = heap {
@@ -8999,7 +9000,9 @@ impl Host {
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
         for (shadow, _) in &declared {
             if shadow.card_make_before(|size| {
-                let before = self.uav_buffer(Pool::Copies, crate::shadow::card_hash_bytes(size))?;
+                let bytes = crate::shadow::card_hash_bytes(size);
+                let before = crate::card_pool::buffer(&self.device, bytes)
+                    .or_else(|| self.uav_buffer(Pool::Copies, bytes))?;
                 name(&before, || "title buffer on the card, hashes of its pieces".into());
                 Some(before)
             }) {
@@ -12770,7 +12773,9 @@ impl HostList {
     /// a card of its own each of them crosses the bus.
     fn make_card_budget(&self) -> Option<ID3D12Resource> {
         self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
-        let buffer = host()?.uav_buffer(Pool::Bind, 256)?;
+        let host = host()?;
+        let buffer = crate::card_pool::buffer(&host.device, 256)
+            .or_else(|| host.uav_buffer(Pool::Bind, 256))?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
     }
