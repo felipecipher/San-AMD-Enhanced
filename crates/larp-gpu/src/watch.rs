@@ -20,6 +20,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
 
+use crate::pagetable::PageBits;
+
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
 /// big buffers cost more than the copies they saved.
@@ -444,12 +446,12 @@ const BLOCK: usize = PAGE;
 
 struct Guards {
     /// Blocks we made read-only.
-    protected: BTreeSet<usize>,
+    protected: PageBits,
     /// Of those, the ones not written since a copy took them.
-    clean: BTreeSet<usize>,
+    clean: PageBits,
     /// Blocks already copied as zeros. While they remain wholly uncommitted,
     /// the copy can skip hundreds of MB of failing kernel reads per world frame.
-    absent: BTreeSet<usize>,
+    absent: PageBits,
     /// Other addresses of guarded blocks' bytes, made read-only with them:
     /// alias block → the guarded blocks whose bytes it shows. The title
     /// maps some physical pages twice and writes them through the other
@@ -462,16 +464,16 @@ struct Guards {
     alias_of: BTreeMap<usize, BTreeSet<usize>>,
     /// Blocks found to be view memory by a guarding,
     /// kept until the runtime maps or unmaps them ([`title_memory_remapped`]).
-    views: BTreeSet<usize>,
+    views: PageBits,
 }
 
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
-    protected: BTreeSet::new(),
-    clean: BTreeSet::new(),
-    absent: BTreeSet::new(),
+    protected: PageBits::new(),
+    clean: PageBits::new(),
+    absent: PageBits::new(),
     alias: BTreeMap::new(),
     alias_of: BTreeMap::new(),
-    views: BTreeSet::new(),
+    views: PageBits::new(),
 });
 
 // The other addresses of a guarded block's bytes. The title shows some
@@ -521,7 +523,7 @@ pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 3] = [const { std::syn
 /// is guarded instead of watched: writes by the title's threads still fault
 /// and are noted, and the kernel's are opened by [`kernel_write_begins`].
 fn known_view(g: &Guards, block: usize) -> bool {
-    g.views.contains(&block) || g.protected.contains(&block) || g.absent.contains(&block)
+    g.views.contains(block) || g.protected.contains(block) || g.absent.contains(block)
 }
 
 fn guards() -> std::sync::MutexGuard<'static, Guards> {
@@ -620,6 +622,12 @@ pub(crate) fn locks_state() -> (bool, bool, String) {
     (guards_held, journal_held, text)
 }
 
+/// Maximal contiguous runs `[d_start, d_end)` of blocks in `[first, last)`
+/// that are absent from `set`. Returns an empty `Vec` (zero heap allocation)
+/// when every block in `[first, last)` is present.
+fn missing_runs(set: &PageBits, first: usize, last: usize) -> Vec<(usize, usize)> {
+    set.missing_runs(first, last)
+}
 /// For view memory: the pages of `[start, end)`'s blocks written since
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
@@ -631,18 +639,18 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // first one's state, and a guarded view is one long run of read-only
     // pages: 0.6 ms for the title's 174 MB heap, 16 times a frame, and most
     // of the 68 ms a frame of "guards".
+    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     let known = {
         let g = guards();
-        let first = start / BLOCK;
-        g.protected.contains(&first) || g.absent.contains(&first) || g.views.contains(&first)
+        g.protected.contains(first) || g.absent.contains(first) || g.views.contains(first)
     };
     if !known && !is_view(start, end) {
         return None;
     }
     {
         let mut g = guards();
-        if !g.views.contains(&(start / BLOCK)) {
-            g.views.extend(start / BLOCK..end.div_ceil(BLOCK));
+        if !g.views.contains(first) {
+            g.views.insert_range(first, last);
         }
     }
     Some(guard_view(start, end))
@@ -655,52 +663,50 @@ fn guard_view(start: usize, end: usize) -> Vec<usize> {
     install();
     let mut g = guards();
     let mut written = Vec::new();
-    let mut run: Option<usize> = None;
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
-    // The range's clean blocks, in order: read off the set in one pass,
-    // not looked up one block at a time. A frame asks about some 10 GB of
-    // view memory, 150,000 blocks, nearly all clean: the lookups were most
-    // of the 60-90 ms a frame of "guards". What the loop adds to
-    // the set meanwhile is the block it stands at or ones before it.
-    let clean: Vec<usize> = g.clean.range(first..last).copied().collect();
-    if clean.len() == last - first {
+    // Nearly all blocks queried per frame (~150,000) are clean: extract only
+    // the missing (dirty) runs via 64-block bitwise scans — zero heap
+    // allocation when all blocks are clean.
+    let dirty_runs = missing_runs(&g.clean, first, last);
+    if dirty_runs.is_empty() {
         // Nothing written, mapped or new since the range was last taken.
         return written;
     }
-    let mut next_clean = 0;
     let mut uncommitted_until = first;
-    for block in first..=last {
-        while next_clean < clean.len() && clean[next_clean] < block {
-            next_clean += 1;
-        }
-        let is_clean = next_clean < clean.len() && clean[next_clean] == block;
-        let mut open = block < last && !is_clean;
-        if open && g.absent.contains(&block) {
-            // Ordinary commits need no runtime mapping notification. Reuse
-            // this asking's query for the following blocks in the same region.
-            if block >= uncommitted_until {
-                uncommitted_until = uncommitted_end(block);
+    for (d_start, d_end) in dirty_runs {
+        let mut run: Option<usize> = None;
+        for block in d_start..d_end {
+            let mut open = true;
+            if g.absent.contains(block) {
+                // Ordinary commits need no runtime mapping notification. Reuse
+                // this asking's query for the following blocks in the same region.
+                if block >= uncommitted_until {
+                    uncommitted_until = uncommitted_end(block);
+                }
+                open = block >= uncommitted_until;
+                if open {
+                    g.absent.remove(block);
+                }
             }
-            open = block >= uncommitted_until;
             if open {
-                g.absent.remove(&block);
+                written.extend(block * BLOCK / PAGE..(block + 1) * BLOCK / PAGE);
+                if g.protected.contains(block) {
+                    // Written through the runtime, still read-only.
+                    g.clean.insert(block);
+                    // A view of its bytes mapped since ([`views_mapped`]) is
+                    // guarded now (none changes if all are read-only already).
+                    protect_aliases(&mut g, block, block + 1);
+                } else {
+                    run.get_or_insert(block);
+                    continue;
+                }
             }
-        }
-        if open {
-            written.extend(block * BLOCK / PAGE..(block + 1) * BLOCK / PAGE);
-            if g.protected.contains(&block) {
-                // Written through the runtime, still read-only.
-                g.clean.insert(block);
-                // A view of its bytes mapped since ([`views_mapped`]) is
-                // guarded now (none changes if all are read-only already).
-                protect_aliases(&mut g, block, block + 1);
-            } else {
-                run.get_or_insert(block);
-                continue;
+            if let Some(from) = run.take() {
+                protect(&mut g, from, block);
             }
         }
         if let Some(from) = run.take() {
-            protect(&mut g, from, block);
+            protect(&mut g, from, d_end);
         }
     }
     drop(g);
@@ -767,8 +773,8 @@ fn protect(g: &mut Guards, from: usize, to: usize) {
         ) != 0
     };
     let note = |g: &mut Guards, from: usize, to: usize| {
-        g.protected.extend(from..to);
-        g.clean.extend(from..to);
+        g.protected.insert_range(from, to);
+        g.clean.insert_range(from, to);
     };
     if set(from, to) {
         note(g, from, to);
@@ -793,22 +799,17 @@ pub(crate) fn views_mapped(at: usize, len: usize) {
     if len == 0 {
         return;
     }
-    let mut others = Vec::new();
-    for block in at / BLOCK..at.saturating_add(len).div_ceil(BLOCK) {
-        let aliases = crate::titleviews::aliases_of_block(block * BLOCK);
-        if aliases.len() < MANY_VIEWS {
-            others.extend(aliases.into_iter().map(|a| a / BLOCK));
-        }
-    }
-    if others.is_empty() {
+    let mut g = guards();
+    if g.protected.is_empty() {
         return;
     }
-    let mut g = guards();
-    for block in others {
-        if g.protected.contains(&block) && g.clean.remove(&block) {
+    let g = &mut *g;
+    crate::titleviews::aliases_of_range(at, len, MANY_VIEWS, |a| {
+        let block = a / BLOCK;
+        if g.protected.contains(block) && g.clean.remove(block) {
             ALIASES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-    }
+    });
 }
 
 /// Whether every block of `[at, at + len)` is one we made read-only
@@ -844,13 +845,13 @@ pub(crate) fn read_only_why(at: usize, len: usize) -> u8 {
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return 1,
     };
-    if g.protected.range(first..last).count() == last - first {
+    if g.protected.first_missing(first, last) == last {
         return 0;
     }
-    let known = |b: &usize| {
-        g.protected.contains(b) || g.absent.contains(b) || g.views.contains(b) || g.alias.contains_key(b) || g.alias_of.contains_key(b)
+    let known = |b: usize| {
+        g.protected.contains(b) || g.absent.contains(b) || g.views.contains(b) || g.alias.contains_key(&b) || g.alias_of.contains_key(&b)
     };
-    if (first..last).all(|b| known(&b)) { 2 } else { 3 }
+    if (first..last).all(known) { 2 } else { 3 }
 }
 
 /// Sets one block's protection; true if it was set.
@@ -870,7 +871,7 @@ fn set_block(block: usize, protection: u32) -> bool {
 fn protect_aliases(g: &mut Guards, from: usize, to: usize) {
     use windows_sys::Win32::System::Memory::PAGE_READONLY;
     for block in from..to {
-        if !g.protected.contains(&block) {
+        if !g.protected.contains(block) {
             continue;
         }
         let aliases = crate::titleviews::aliases_of_block(block * BLOCK);
@@ -884,7 +885,7 @@ fn protect_aliases(g: &mut Guards, from: usize, to: usize) {
         for alias in aliases {
             let a = alias / BLOCK;
             // Read-only already: guarded itself, or an alias of another.
-            let read_only = g.protected.contains(&a) || g.alias.contains_key(&a);
+            let read_only = g.protected.contains(a) || g.alias.contains_key(&a);
             if !read_only && !set_block(a, PAGE_READONLY) {
                 continue;
             }
@@ -905,7 +906,7 @@ fn release_aliases(g: &mut Guards, block: usize) -> usize {
         shown.remove(&block);
         if shown.is_empty() {
             g.alias.remove(&a);
-            if !g.protected.contains(&a) {
+            if !g.protected.contains(a) {
                 opened += usize::from(set_block(a, PAGE_READWRITE));
             }
         }
@@ -935,6 +936,20 @@ fn uncommitted_end(block: usize) -> usize {
 /// Gives write access back to the guarded blocks of `[start, end)` and
 /// notes them written; true if any was guarded.
 fn open(g: &mut Guards, start: usize, end: usize) -> bool {
+    if start >= end || (g.protected.is_empty() && g.alias.is_empty()) {
+        return false;
+    }
+    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    // Zero-allocation fast path for single-block writes (every VEH fault in
+    // `on_write` and single-piece `writing`/`our_write`) when no aliases exist.
+    if first + 1 == last && g.alias.is_empty() {
+        if g.protected.remove(first) {
+            g.clean.remove(first);
+            set_block(first, windows_sys::Win32::System::Memory::PAGE_READWRITE);
+            return true;
+        }
+        return false;
+    }
     let mut to_open = Vec::new();
     let opened = open_into(g, start, end, &mut to_open);
     open_blocks(to_open);
@@ -979,15 +994,31 @@ pub(crate) fn opening(ranges: impl Iterator<Item = (usize, usize)>) {
 /// [`open`]'s notes; the blocks to give write access back to are put in
 /// `to_open` if `later`, else opened here one by one.
 fn open_into(g: &mut Guards, start: usize, end: usize, to_open: &mut Vec<usize>) -> bool {
-    let range = start / BLOCK..end.div_ceil(BLOCK);
-    let blocks: Vec<usize> = g.protected.range(range.clone()).copied().collect();
+    if start >= end || (g.protected.is_empty() && g.alias.is_empty()) {
+        return false;
+    }
+    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    // Single-block fast path (e.g. 64 KiB pieces in `opening`) when `first` is
+    // not itself an alias: avoids allocating `blocks` and `shown` `Vec`s.
+    if first + 1 == last && (g.alias.is_empty() || !g.alias.contains_key(&first)) {
+        if g.protected.remove(first) {
+            g.clean.remove(first);
+            to_open.push(first);
+            let _ = release_aliases(g, first);
+            return true;
+        }
+        return false;
+    }
+    let range = first..last;
+    let mut blocks = Vec::new();
+    g.protected.for_each_in_range(first, last, |b| blocks.push(b));
     // Aliases in the range: the guarded blocks whose bytes they show are
     // written as well.
     let shown: Vec<usize> = g.alias.range(range).flat_map(|(_, s)| s.iter().copied()).collect();
     let mut opened = false;
     for block in blocks.into_iter().chain(shown) {
-        if g.protected.remove(&block) {
-            g.clean.remove(&block);
+        if g.protected.remove(block) {
+            g.clean.remove(block);
             // A block we made read-only.
             to_open.push(block);
             opened = true;
@@ -1112,12 +1143,25 @@ pub(crate) fn our_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> 
     // so they are counted and uploaded again, as for [`writing`].
     crate::texevents::ours(at, len);
     let end = at.saturating_add(len);
-    let mut g = guards();
-    open(&mut g, at, end);
+    // Committed title heaps (`XMemVirtualAlloc`) are never protected by `watch`
+    // read-only guards (they use OS `MEM_WRITE_WATCH` instead). Skip acquiring
+    // the global `GUARDS` lock when writing into committed heaps (unless
+    // diagnostics `writers::observing()` is active).
     #[cfg(feature = "diagnostics")]
-    unobserve(at, end);
-    let r = write();
-    drop(g);
+    let skip_guards = crate::regions::in_committed_heap(at, len) && !crate::writers::observing();
+    #[cfg(not(feature = "diagnostics"))]
+    let skip_guards = crate::regions::in_committed_heap(at, len);
+    let r = if skip_guards {
+        write()
+    } else {
+        let mut g = guards();
+        open(&mut g, at, end);
+        #[cfg(feature = "diagnostics")]
+        unobserve(at, end);
+        let r = write();
+        drop(g);
+        r
+    };
     // In the heap fed in the card's memory: the bytes go up to it too.
     crate::heapfeed::layer_wrote(at, len);
     r
@@ -1215,6 +1259,96 @@ impl Spans {
     }
 }
 
+/// Cache-line-isolated count of active or pending remaps in [`SPANS`].
+/// Readers check this after publishing their private [`ReaderSlot`], avoiding
+/// the global [`SPANS`] mutex whenever no remap is in flight.
+#[repr(align(64))]
+struct ActiveChanges(std::sync::atomic::AtomicU32);
+
+static ACTIVE_CHANGES: ActiveChanges = ActiveChanges(std::sync::atomic::AtomicU32::new(0));
+
+/// Maximum concurrent threads using the lock-free reader fast path; any excess
+/// threads fall back cleanly to the [`SPANS`] mutex.
+const READER_SLOTS: usize = 64;
+
+/// Cache-line-isolated per-thread slot for lock-free in-place read tracking.
+#[repr(align(64))]
+struct ReaderSlot {
+    /// Non-zero while the owning thread holds a fast-path [`Reading`] guard.
+    active: std::sync::atomic::AtomicU32,
+    /// True while owned by a live thread's TLS lease; recycled on thread exit.
+    claimed: std::sync::atomic::AtomicBool,
+}
+
+static READER_SLOTS_TABLE: [ReaderSlot; READER_SLOTS] = [const {
+    ReaderSlot {
+        active: std::sync::atomic::AtomicU32::new(0),
+        claimed: std::sync::atomic::AtomicBool::new(false),
+    }
+}; READER_SLOTS];
+
+struct ReaderSlotLease(Option<usize>);
+
+impl Drop for ReaderSlotLease {
+    fn drop(&mut self) {
+        if let Some(idx) = self.0 {
+            READER_SLOTS_TABLE[idx].claimed.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+thread_local! {
+    static READER_LEASE: ReaderSlotLease = {
+        use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+        let mut found = None;
+        for (i, slot) in READER_SLOTS_TABLE.iter().enumerate() {
+            if slot.claimed.compare_exchange(false, true, AcqRel, Relaxed).is_ok() {
+                found = Some(i);
+                break;
+            }
+        }
+        ReaderSlotLease(found)
+    };
+}
+
+/// Tries to acquire a lock-free fast-path [`Reading`] guard using this thread's
+/// cache-padded [`ReaderSlot`] and a Dekker `SeqCst` handshake with
+/// [`ACTIVE_CHANGES`]. Returns `None` if a remap is active, this thread is
+/// already inside a fast-path read (reentrant), or all slots are claimed.
+#[inline]
+fn try_fast_read() -> Option<Reading> {
+    use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+    let idx = READER_LEASE.try_with(|lease| lease.0).ok().flatten()?;
+    let slot = &READER_SLOTS_TABLE[idx];
+    if slot.active.load(Relaxed) != 0 {
+        return None;
+    }
+    slot.active.store(1, SeqCst);
+    if ACTIVE_CHANGES.0.load(SeqCst) == 0 {
+        return Some(Reading {
+            inner: ReadingInner::Fast(idx),
+            _not_send: std::marker::PhantomData,
+        });
+    }
+    // A remap is in flight: release our fast-path claim and wake any remapper
+    // waiting on READER_SLOTS_TABLE before falling back to exact range checks
+    // under SPANS.
+    release_fast_slot(idx);
+    None
+}
+
+#[inline]
+fn release_fast_slot(idx: usize) {
+    use std::sync::atomic::Ordering::SeqCst;
+    READER_SLOTS_TABLE[idx].active.store(0, SeqCst);
+    if ACTIVE_CHANGES.0.load(SeqCst) != 0 {
+        let s = spans();
+        if s.waiting > 0 {
+            SPANS_LEFT.notify_all();
+        }
+    }
+}
+
 /// A read's or a change's place in [`SPANS`] (its number, and whether a
 /// change), given up when dropped.
 struct Span(u64, bool);
@@ -1224,6 +1358,7 @@ impl Drop for Span {
         let mut s = spans();
         if self.1 {
             s.changes.retain(|c| c.0 != self.0);
+            ACTIVE_CHANGES.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         } else if let Some(i) = s.reads.iter().position(|r| r.0 == self.0) {
             s.reads.swap_remove(i);
         }
@@ -1328,6 +1463,11 @@ fn install_gap() {
         if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS || r.NumberParameters < 2 {
             return EXCEPTION_CONTINUE_SEARCH;
         }
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `ContextRecord` is valid for the faulting thread.
+        if crate::safecopy::is_in_place_rip(unsafe { (*(*info).ContextRecord).Rip }) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
         // (The thread that makes a change touches none of its bytes.)
         if CHANGING.get() != 0 {
             return EXCEPTION_CONTINUE_SEARCH;
@@ -1404,8 +1544,12 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
         s.next += 1;
         let id = s.next;
         s.changes.push((id, at, end, false));
+        ACTIVE_CHANGES.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         while s.reads.iter().any(|r| meet(r.1, r.2, at, end))
             || s.changes.iter().any(|c| c.3 && meet(c.1, c.2, at, end))
+            || READER_SLOTS_TABLE
+                .iter()
+                .any(|r| r.active.load(std::sync::atomic::Ordering::SeqCst) != 0)
         {
             s = spans_wait(s, crate::stall::Doing::ChangeWait, at);
         }
@@ -1422,32 +1566,65 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
     }
 }
 
+enum ReadingInner {
+    Fast(usize),
+    Slow(#[allow(dead_code)] Span),
+}
+
+impl Drop for ReadingInner {
+    fn drop(&mut self) {
+        if let ReadingInner::Fast(idx) = *self {
+            release_fast_slot(idx);
+        }
+    }
+}
+
 /// What a read of title memory in place holds ([`title_memory_reading`]).
-pub struct Reading(#[allow(dead_code)] Span);
+/// Bound to the acquiring thread (`!Send` / `!Sync`) so its fast-path slot
+/// lease cannot outlive the thread.
+pub struct Reading {
+    #[allow(dead_code)]
+    inner: ReadingInner,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
 
 /// For reading title memory `[at, at + len)` in place: until what it
 /// returns is dropped, the runtime changes no mapping of those bytes, so
 /// memory found mapped stays mapped. Not to be taken twice by one thread,
 /// nor held across anything that maps title memory.
+///
+/// Always uses exact-range `SPANS` tracking (never a global fast-path
+/// `ReaderSlot`) because callers such as `larp-hle` `files.rs` hold this guard
+/// across blocking kernel `ReadFile` disk I/O; holding a global `ReaderSlot`
+/// across disk I/O would stall all unrelated `XMemMapPhysicalPages` remaps.
 pub fn title_memory_reading(at: usize, len: usize) -> Reading {
     let end = at.saturating_add(len);
     let mut s = spans();
     while s.changes.iter().any(|c| meet(c.1, c.2, at, end)) {
         s = spans_wait(s, crate::stall::Doing::ReadingWait, at);
     }
-    Reading(s.read(at, end))
+    Reading {
+        inner: ReadingInner::Slow(s.read(at, end)),
+        _not_send: std::marker::PhantomData,
+    }
 }
 
 /// [`title_memory_reading`] if it can be had at once: `None` while the
 /// runtime changes a mapping of those bytes (or waits to), for a caller
 /// that has another way to read and would rather not wait.
 pub fn title_memory_reading_now(at: usize, len: usize) -> Option<Reading> {
+    if let Some(fast) = try_fast_read() {
+        return Some(fast);
+    }
     let end = at.saturating_add(len);
     let mut s = spans();
     if s.changes.iter().any(|c| meet(c.1, c.2, at, end)) {
         return None;
     }
-    Some(Reading(s.read(at, end)))
+    Some(Reading {
+        inner: ReadingInner::Slow(s.read(at, end)),
+        _not_send: std::marker::PhantomData,
+    })
 }
 
 /// The runtime mapped or unmapped title memory `[at, at + len)`: what it
@@ -1477,29 +1654,57 @@ pub fn title_memory_view_again(at: usize, len: usize) {
 fn unguarded(at: usize, len: usize) {
     // The views the runtime told us of there are no longer what it shows.
     crate::titleviews::views_gone(at, len);
-    let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    let range = first..last;
     // Other bytes now, with their own protection.
     #[cfg(feature = "diagnostics")]
     if crate::writers::observing() {
         OBSERVED.lock().unwrap_or_else(|e| e.into_inner()).retain(|block, _| !range.contains(block));
     }
     let mut g = guards();
-    let absent: Vec<usize> = g.absent.range(range.clone()).copied().collect();
-    for block in absent {
-        g.absent.remove(&block);
+    // Single-block fast path (common for `XMemMapPhysicalPagesScatter`
+    // single-page remaps): zero `Vec` allocations under `GUARDS`.
+    if first + 1 == last {
+        g.absent.remove(first);
+        g.views.remove(first);
+        if g.protected.remove(first) {
+            g.clean.remove(first);
+            let _opened = release_aliases(&mut g, first);
+            #[cfg(feature = "diagnostics")]
+            crate::vmcalls::aliases_released(_opened);
+        }
+        if !g.alias.is_empty()
+            && let Some(shown) = g.alias.remove(&first)
+        {
+            for block in shown {
+                if let Some(set) = g.alias_of.get_mut(&block) {
+                    set.remove(&first);
+                    if set.is_empty() {
+                        g.alias_of.remove(&block);
+                    }
+                }
+            }
+        }
+        return;
     }
-    let views: Vec<usize> = g.views.range(range.clone()).copied().collect();
-    for block in views {
-        g.views.remove(&block);
-    }
-    let blocks: Vec<usize> = g.protected.range(range.clone()).copied().collect();
-    for block in blocks {
-        g.protected.remove(&block);
-        g.clean.remove(&block);
-        // Its aliases elsewhere still show the old pages, read-only by us.
-        let _opened = release_aliases(&mut g, block);
-        #[cfg(feature = "diagnostics")]
-        crate::vmcalls::aliases_released(_opened);
+    g.absent.remove_range(first, last);
+    g.views.remove_range(first, last);
+    if !g.protected.is_empty() {
+        if g.alias_of.is_empty() {
+            g.protected.remove_range(first, last);
+            g.clean.remove_range(first, last);
+        } else {
+            let mut blocks = Vec::new();
+            g.protected.for_each_in_range(first, last, |b| blocks.push(b));
+            g.protected.remove_range(first, last);
+            g.clean.remove_range(first, last);
+            for block in blocks {
+                // Its aliases elsewhere still show the old pages, read-only by us.
+                let _opened = release_aliases(&mut g, block);
+                #[cfg(feature = "diagnostics")]
+                crate::vmcalls::aliases_released(_opened);
+            }
+        }
     }
     // Aliases mapped anew here are read-write and show other bytes now.
     let aliases: Vec<usize> = g.alias.range(range).map(|(&a, _)| a).collect();
@@ -1531,6 +1736,11 @@ fn install() {
             || r.NumberParameters < 2
             || r.ExceptionInformation[0] != WRITE
         {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `ContextRecord` is valid for the faulting thread.
+        if crate::safecopy::is_in_place_rip(unsafe { (*(*info).ContextRecord).Rip }) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         let at = r.ExceptionInformation[1];
@@ -1606,7 +1816,7 @@ pub(crate) fn observe(start: usize, end: usize) {
     let g = guards();
     let mut observed = OBSERVED.lock().unwrap_or_else(|e| e.into_inner());
     for block in start / BLOCK..end.div_ceil(BLOCK) {
-        if g.protected.contains(&block) || g.absent.contains(&block) || g.views.contains(&block) || observed.contains_key(&block) {
+        if g.protected.contains(block) || g.absent.contains(block) || g.views.contains(block) || observed.contains_key(&block) {
             continue;
         }
         let mut old = 0;
