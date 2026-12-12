@@ -35,7 +35,7 @@
 //! the rest ([`Queue`]'s first lane). The rest is made after the hold, beside
 //! the title, by fewer workers at a lower priority ([`role`]).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -70,6 +70,9 @@ pub(crate) struct Pending {
     base: Option<Arc<Pending>>,
     /// Queued in the first lane and not finished ([`FIRST_WAITING`]).
     first: AtomicBool,
+    /// Exhausted its compile grace window once under a budgeted wait: the next
+    /// ask waits in full (`crate::viking_drop`).
+    dropped_once: AtomicBool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -94,6 +97,7 @@ impl Pending {
             dropped: Mutex::new(None),
             base: None,
             first: AtomicBool::new(false),
+            dropped_once: AtomicBool::new(false),
         }
     }
 
@@ -114,6 +118,7 @@ impl Pending {
             dropped: Mutex::new(None),
             base: Some(base.clone()),
             first: AtomicBool::new(false),
+            dropped_once: AtomicBool::new(false),
         }
     }
 
@@ -256,6 +261,16 @@ impl Pending {
         } else {
             drawn_before(&self.key)
         }
+    }
+
+    /// What the host driver compiles for it, one key per shader ([`Queue::pop`]):
+    /// the shared container (never freed), and the low bit for a quad mask
+    /// variant's pixel stage, which is a program of its own.
+    fn stage_keys(&self) -> impl Iterator<Item = usize> + '_ {
+        let quad = self.base.is_some();
+        self.shaders
+            .iter()
+            .map(move |s| Arc::as_ptr(s) as usize | usize::from(quad && s.stage == "pixel"))
     }
 
     /// Whether what a draw or dispatch with it would have written can be
@@ -676,9 +691,16 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         if !p.lasting()
             && !cull
             && !screen_pass
+            && !p.dropped_once.load(Ordering::Relaxed)
             && let Some(budget) = pipeline_wait_budget()
         {
             wait_budgeted(p, frame, budget);
+            if p.made.get().is_none() && crate::viking_drop::over(Arc::as_ptr(p) as usize) {
+                // This pipeline has exhausted its compile grace window;
+                // the next ask waits in full so an unknown one-time draw
+                // can never be lost forever.
+                p.dropped_once.store(true, Ordering::Relaxed);
+            }
         } else if waits_for_all() {
             wait_for(p, frame);
         } else {
@@ -736,11 +758,13 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
 fn pipeline_wait_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let budget = parse_wait_budget(std::env::var("LARP_PIPELINE_WAIT_MS").ok().as_deref());
+        let budget = parse_wait_budget(
+            crate::viking_drop::budget(std::env::var("LARP_PIPELINE_WAIT_MS").ok()).as_deref(),
+        );
         if let Some(d) = budget {
             tracing::info!(
                 budget_ms = d.as_millis() as u64,
-                "pipelines: graphics pipelines use opt-in per-frame wait budget (LARP_PIPELINE_WAIT_MS)"
+                "pipelines: graphics pipelines use per-frame worker wait budget (LARP_PIPELINE_WAIT_MS)"
             );
         }
         budget
@@ -1704,6 +1728,10 @@ const QUEUED: u8 = 1;
 const REQUESTED: u8 = 2;
 const MAKING: u8 = 3;
 
+/// How far into the graphics lane [`Queue::pop`] looks for a pipeline
+/// whose new shaders no other worker is compiling (#4434).
+const GRAPHICS_SCAN: usize = 256;
+
 /// The workers' queue: what a draw or dispatch asks for, then the first
 /// lane (a `drawn` hold's, [`hold_drawn`]; empty with an `all` hold), then
 /// the rest in the order queued.
@@ -1711,6 +1739,12 @@ struct Queue {
     first: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    /// Every shader a popped pipeline had ([`Pending::stage_keys`]): the
+    /// first pipeline with one has the driver compile it.
+    started: BTreeSet<usize>,
+    /// Of those, the ones the first pipeline is still being made with, and
+    /// by which worker: until that worker pops again ([`Queue::done`]).
+    compiling: Vec<(usize, usize)>,
 }
 
 /// The first entry of `lane` that still stands at `state`, taken off it.
@@ -1724,7 +1758,14 @@ impl Queue {
             first: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
+            started: BTreeSet::new(),
+            compiling: Vec::new(),
         }
+    }
+
+    /// Worker `worker` made what it popped last (or leaves).
+    fn done(&mut self, worker: usize) {
+        self.compiling.retain(|&(w, _)| w != worker);
     }
 
     /// Queues a pipeline (in the first lane if `first`, and counted in it
@@ -1750,16 +1791,45 @@ impl Queue {
 
     /// The next to make, and whether it is of the rest (not asked for, not
     /// of the first lane); of the rest only if `rest`.
-    fn pop(&mut self, rest: bool) -> Option<(Arc<Pending>, bool)> {
+    fn pop(&mut self, worker: usize, rest: bool) -> Option<(Arc<Pending>, bool)> {
+        self.done(worker);
         // A requested entry can have been claimed by a title thread ([`claim`]);
         // a queued one can have been asked for since, and claimed.
         let (p, of_rest) = match take_at(&mut self.requested, REQUESTED).or_else(|| take_at(&mut self.first, QUEUED)) {
             Some(p) => (p, false),
-            None if rest => (take_at(&mut self.queued, QUEUED)?, true),
+            None if rest => (self.pop_graphics()?, true),
             None => return None,
         };
+        for key in p.stage_keys() {
+            if self.started.insert(key) {
+                self.compiling.push((worker, key));
+            }
+        }
         p.queue_state.store(MAKING, Ordering::Relaxed);
         Some((p, of_rest))
+    }
+
+    /// The first queued pipeline none of whose shaders another worker is
+    /// compiling for the first time, within [`GRAPHICS_SCAN`] of the front;
+    /// else the front one (#4434).
+    fn pop_graphics(&mut self) -> Option<Arc<Pending>> {
+        while self.queued.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED) {
+            self.queued.pop_front();
+        }
+        let compiling = &self.compiling;
+        let at = if compiling.is_empty() {
+            0
+        } else {
+            self.queued
+                .iter()
+                .take(GRAPHICS_SCAN)
+                .position(|p| {
+                    p.queue_state.load(Ordering::Relaxed) == QUEUED
+                        && !p.stage_keys().any(|k| compiling.iter().any(|&(_, c)| c == k))
+                })
+                .unwrap_or(0)
+        };
+        self.queued.remove(at)
     }
 }
 
@@ -1806,9 +1876,10 @@ fn next(index: usize, workers: usize) -> Option<(Arc<Pending>, bool)> {
     loop {
         let role = role(index, workers, background_workers(), DRAWN_RELEASED.load(Ordering::Relaxed));
         if role == Role::Leave {
+            queue.done(index);
             return None;
         }
-        if let Some(job) = queue.pop(role == Role::Any) {
+        if let Some(job) = queue.pop(index, role == Role::Any) {
             return Some(job);
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -1868,8 +1939,7 @@ fn spawn_worker(i: usize, workers: usize) -> bool {
         .name(format!("larp-pipelines-{i}"))
         .spawn(move || {
             use windows::Win32::System::Threading::{
-                GetCurrentThread, GetCurrentThreadId, OpenThread, SetThreadPriority,
-                THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST, THREAD_SET_LIMITED_INFORMATION,
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST,
             };
             WORKER_SLOT.set(slot);
             disable_worker_power_throttling();
@@ -2774,7 +2844,7 @@ mod tests {
     }
 
     fn drained(queue: &mut Queue, rest: bool) -> Vec<(String, bool)> {
-        std::iter::from_fn(|| queue.pop(rest)).map(|(p, of_rest)| (p.shaders[0].hash.clone(), of_rest)).collect()
+        std::iter::from_fn(|| queue.pop(0, rest)).map(|(p, of_rest)| (p.shaders[0].hash.clone(), of_rest)).collect()
     }
 
     fn named(list: &[(&str, bool)]) -> Vec<(String, bool)> {

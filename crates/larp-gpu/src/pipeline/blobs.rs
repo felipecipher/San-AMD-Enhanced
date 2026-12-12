@@ -79,6 +79,14 @@ fn disk_index(dir: &Path) -> &'static DiskIndex {
     DISK_INDEX.get_or_init(|| DiskIndex::scan(dir))
 }
 
+fn invalidate_indexed(name: &str) {
+    if let (Some(index), Some(key)) = (DISK_INDEX.get(), parse_hex(name)) {
+        index.remove(&key);
+    }
+}
+
+static FLUSH: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+
 pub(super) fn ensure_valid_stamp() {
     static CHECKED: OnceLock<()> = OnceLock::new();
     let Some(dir) = DIR.get() else { return };
@@ -705,9 +713,7 @@ pub(crate) fn pipeline(
                     return Ok(pso);
                 }
                 Err(e) => {
-                    if let Some(store) = store {
-                        store.invalidate_indexed(name);
-                    }
+                    invalidate_indexed(name);
                     let first = {
                         let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
                         let first = refused.is_empty();
@@ -727,16 +733,12 @@ pub(crate) fn pipeline(
             }
         }
         Found::Absent => {
-            if let Some(store) = store {
-                store.invalidate_indexed(name);
-            }
+            invalidate_indexed(name);
             COUNTS.absent.fetch_add(1, Relaxed);
             ("no blob".to_owned(), false)
         }
         Found::Damaged => {
-            if let Some(store) = store {
-                store.invalidate_indexed(name);
-            }
+            invalidate_indexed(name);
             COUNTS.damaged.fetch_add(1, Relaxed);
             ("its blob damaged".to_owned(), true)
         }
@@ -809,7 +811,11 @@ fn forget(name: &str) {
     if let Some(queued) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         queued.remove(name);
     }
-    COUNTS.queue.fetch_sub(1, Relaxed);
+    if COUNTS.queue.fetch_sub(1, AcqRel) == 1 {
+        let (lock, done) = &FLUSH;
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
+    }
 }
 
 /// Sends `job` to the writer, starting it on first use.

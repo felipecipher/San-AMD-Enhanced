@@ -132,6 +132,7 @@ mod stall;
 pub mod streamed;
 pub mod tablefill;
 mod vmcalls;
+mod viking_drop;
 mod watch;
 pub mod wcheap;
 pub mod wcdemand;

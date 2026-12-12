@@ -2516,8 +2516,8 @@ impl State {
             input_copies,
             local_drawn,
             local_dispatched,
-            consts_gen,
-            bind_cache,
+            consts_gen: _,
+            bind_cache: _,
         } = self;
         if *local_drawn != 0 {
             DRAWN.0.fetch_add(*local_drawn, Ordering::Relaxed);
@@ -3790,6 +3790,16 @@ impl State {
             return false;
         };
         let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0), 0);
+        let refreshes = &mut self.refreshes;
+        let mut ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
+            let len = s.left(a);
+            #[cfg(feature = "diagnostics")]
+            crate::rootsize::used(true, a, 0, len, len);
+            refreshes.refresh(list, s, a, len, Ask::sizeless(Who::RootUav));
+            if writes {
+                s.gpu_writes(list, a, len);
+            }
+        };
         let index = if let Some((index, shadow)) = self.root_uav_slots.get(&key) {
             if let (Some(a), Some(s)) = (address, shadow) {
                 ready(a, s);
@@ -4436,7 +4446,7 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
-        if x > crate::indirect::PART && let Some((param, dword)) = p.group_base {
+        if x > crate::indirect::PART && let Some((param, dword)) = group_base(p) {
             // More than the host runs in one dimension: in parts.
             // SAFETY: an open list with everything set; the parameter
             // and dword are the pipeline's.
