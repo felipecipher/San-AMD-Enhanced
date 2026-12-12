@@ -3993,8 +3993,17 @@ impl State {
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+        static CLAIMED_FRAME: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
-        if FRAME.swap(frame, Ordering::Relaxed) == frame {
+        if crate::perf_flags::heap_pass_claim() {
+            let stamp = frame.saturating_add(1);
+            if CLAIMED_FRAME.load(Ordering::Acquire) >= stamp {
+                return Some(gpu);
+            }
+            if CLAIMED_FRAME.fetch_max(stamp, Ordering::AcqRel) >= stamp {
+                return Some(gpu);
+            }
+        } else if FRAME.swap(frame, Ordering::Relaxed) == frame {
             return Some(gpu);
         }
         let started = std::time::Instant::now();
