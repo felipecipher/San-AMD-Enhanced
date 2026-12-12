@@ -36,7 +36,7 @@
 //! the title, by fewer workers at a lower priority ([`role`]).
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -48,6 +48,10 @@ pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
+    /// The worker making it now, as its index plus one; 0 while no worker
+    /// is ([`Queue::pop`] sets it, the worker clears it when done): whose
+    /// priority a thread that waits for it raises ([`boost_maker`]).
+    maker: AtomicU32,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state).
     key: String,
@@ -66,9 +70,6 @@ pub(crate) struct Pending {
     base: Option<Arc<Pending>>,
     /// Queued in the first lane and not finished ([`FIRST_WAITING`]).
     first: AtomicBool,
-    /// The worker making it at the lowest priority, its index + 1 (the
-    /// rest after a `drawn` hold); 0 otherwise ([`raise_maker`]).
-    maker: AtomicUsize,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -84,6 +85,7 @@ impl Pending {
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
+            maker: AtomicU32::new(0),
             made: OnceLock::new(),
             key,
             asked: AtomicU64::new(u64::MAX),
@@ -92,7 +94,6 @@ impl Pending {
             dropped: Mutex::new(None),
             base: None,
             first: AtomicBool::new(false),
-            maker: AtomicUsize::new(0),
         }
     }
 
@@ -104,6 +105,7 @@ impl Pending {
             shaders: base.shaders.clone(),
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
+            maker: AtomicU32::new(0),
             made: OnceLock::new(),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
@@ -112,7 +114,6 @@ impl Pending {
             dropped: Mutex::new(None),
             base: Some(base.clone()),
             first: AtomicBool::new(false),
-            maker: AtomicUsize::new(0),
         }
     }
 
@@ -588,28 +589,7 @@ static RAISED: AtomicU64 = AtomicU64::new(0);
 /// next pipeline meanwhile, which then has the raise; it sets its own
 /// priority again before the one after ([`WORKER_RAISED`]).
 fn raise_maker(p: &Pending) {
-    let maker = p.maker.load(Ordering::Relaxed);
-    let Some(i) = maker.checked_sub(1) else { return };
-    let Some(handle) = WORKER_THREADS.get(i).map(|h| h.load(Ordering::Relaxed)).filter(|&h| h != 0) else {
-        return;
-    };
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
-    // SAFETY: a worker's thread handle, open for the process's life; a
-    // thread that has ended is not changed by it.
-    let _ = unsafe { SetThreadPriority(HANDLE(handle as *mut _), THREAD_PRIORITY_NORMAL) };
-    // Marked after the raise: a worker that looked at its mark just before
-    // keeps the raise for one pipeline more, never for good.
-    if let Some(raised) = WORKER_RAISED.get(i) {
-        raised.store(true, Ordering::Relaxed);
-    }
-    if RAISED.fetch_add(1, Ordering::Relaxed) == 0 {
-        tracing::debug!(
-            worker = i,
-            "pipelines: a draw or dispatch asked for one a background worker was making, the worker raised \
-             (the first)"
-        );
-    }
+    boost_maker(p);
 }
 
 /// What a pipeline worker makes ([`role`]).
@@ -892,19 +872,22 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         make_here(p);
     } else {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
-        let (lock, done) = &DONE;
-        let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut said = Duration::from_secs(60);
-        while p.made.get().is_none() {
-            held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
-            if started.elapsed() >= said {
-                said *= 2;
-                tracing::warn!(
-                    s = started.elapsed().as_secs(),
-                    being_made = waiting(),
-                    shaders = ?p.shaders,
-                    "pipeline: a draw or dispatch is still waiting for it"
-                );
+        if p.made.get().is_none() {
+            boost_maker(p);
+            let (lock, done) = &DONE;
+            let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut said = Duration::from_secs(60);
+            while p.made.get().is_none() {
+                held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
+                if started.elapsed() >= said {
+                    said *= 2;
+                    tracing::warn!(
+                        s = started.elapsed().as_secs(),
+                        being_made = waiting(),
+                        shaders = ?p.shaders,
+                        "pipeline: a draw or dispatch is still waiting for it"
+                    );
+                }
             }
         }
     }
@@ -1239,6 +1222,10 @@ static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Waits until `p` is made or `left` has passed.
 fn until_made(p: &Pending, left: Duration) {
+    if p.made.get().is_some() {
+        return;
+    }
+    boost_maker(p);
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1400,6 +1387,52 @@ const HOLD_EMPTY: Duration = Duration::from_secs(3);
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
 
+/// Signalled only when the last queued pipeline is finished ([`finished`]),
+/// for [`wait_until_all_made`]: on `DONE` the title's thread would wake at
+/// every pipeline made, thousands at world entry.
+static DRAINED: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+
+/// Whether [`wait_until_all_made`] waits for queued pipelines (`LARP_PIPELINE_WAIT=0`: no).
+fn waits_for_phases() -> bool {
+    static WAITS: OnceLock<bool> = OnceLock::new();
+    *WAITS.get_or_init(|| std::env::var_os("LARP_PIPELINE_WAIT").is_none_or(|v| v != "0"))
+}
+
+/// With at most this many pipelines left and no progress for [`STUCK_AFTER`],
+/// stop blocking the title's startup on the remaining compiles.
+const STUCK_LEFT: u64 = 16;
+const STUCK_AFTER: Duration = Duration::from_secs(90);
+
+/// Waits until `waiting` reaches 0, signalled on `done` under `lock` by
+/// whoever brings it there ([`finished`]), with a periodic 1 s check for
+/// stalled compiles (`left <= STUCK_LEFT` with no progress for `stuck_after`).
+fn await_drained(
+    lock: &Mutex<()>,
+    done: &Condvar,
+    waiting: &AtomicU64,
+    finished: &AtomicU64,
+    stuck_after: Duration,
+) -> u64 {
+    let mut last = (finished.load(Ordering::Relaxed), Instant::now());
+    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        let left = waiting.load(Ordering::Relaxed);
+        if left == 0 {
+            return 0;
+        }
+        let now_finished = finished.load(Ordering::Relaxed);
+        if now_finished != last.0 {
+            last = (now_finished, Instant::now());
+        } else if left <= STUCK_LEFT && last.1.elapsed() >= stuck_after {
+            return left;
+        }
+        let (guard, _) = done
+            .wait_timeout(held, Duration::from_secs(1))
+            .unwrap_or_else(|e| e.into_inner());
+        held = guard;
+    }
+}
+
 /// Returns when no pipeline is queued or being made: called on the
 /// title's thread where the title itself waits for all its pipeline jobs,
 /// at the end of the routine that builds its render phases
@@ -1416,6 +1449,9 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
 /// With a `drawn` hold ([`hold_drawn`]) only the first lane is waited for
 /// ([`FIRST_WAITING`]); the rest goes on being made beside the world.
 pub fn wait_until_all_made() {
+    if !waits_for_phases() {
+        return;
+    }
     let began = Instant::now();
     let drawn = hold_drawn();
     let counted = if drawn { &FIRST_WAITING } else { &WAITING };
@@ -1459,6 +1495,15 @@ fn finished(p: &Pending) {
         FIRST_WAITING.fetch_sub(1, Ordering::Relaxed);
     }
     if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+        // The last one out wakes [`wait_until_all_made`]: signalled under
+        // DRAINED's lock, after the decrement, so a waiter that checked
+        // WAITING under the same lock cannot miss it between its check
+        // and its wait.
+        {
+            let (lock, drained) = &DRAINED;
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            drained.notify_all();
+        }
         say_drained();
     }
 }
@@ -1827,24 +1872,22 @@ fn spawn_worker(i: usize, workers: usize) -> bool {
                 THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST, THREAD_SET_LIMITED_INFORMATION,
             };
             WORKER_SLOT.set(slot);
+            disable_worker_power_throttling();
+            register_worker(i);
+            let spare = (Mutex::new(()), AtomicU8::new(BOOST_NONE));
+            let (prio_lock, prio_mark) = match (PRIORITY_LOCKS.get(i), BOOSTED.get(i)) {
+                (Some(lock), Some(mark)) => (lock, mark),
+                _ => (&spare.0, &spare.1),
+            };
             // Below the title's own threads (loading, recording).
             // SAFETY: a plain call on our own thread.
             unsafe {
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             }
-            // A handle a title thread that waits can raise this one
-            // by ([`raise_maker`]); kept open for the process's life.
-            if let Some(t_slot) = WORKER_THREADS.get(i) {
-                // SAFETY: this thread's own id.
-                let own = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, false, GetCurrentThreadId()) };
-                if let Ok(h) = own {
-                    t_slot.store(h.0 as usize, Ordering::Relaxed);
-                }
-            }
             // Lower still for the rest after a `drawn` hold, beside
             // the title's world ([`hold_drawn`]); `None` once a title
-            // thread raised it ([`WORKER_RAISED`]).
-            let mut lowest = Some(false);
+            // thread raised it ([`boost_maker`]).
+            let mut lowest: Option<bool> = Some(false);
             loop {
                 let asked = Instant::now();
                 let Some((p, of_rest)) = next(i, workers) else {
@@ -1852,29 +1895,28 @@ fn spawn_worker(i: usize, workers: usize) -> bool {
                     tracing::debug!(worker = i, "host pipeline workers: one ends after the drawn hold");
                     return;
                 };
-                let low = !HOLD.load(Ordering::Relaxed) || (of_rest && DRAWN_RELEASED.load(Ordering::Relaxed));
-                if WORKER_RAISED.get(i).is_some_and(|r| r.swap(false, Ordering::Relaxed)) {
+                p.maker.store(worker_id(i), Ordering::Release);
+                if boost_on_pop(prio_lock, prio_mark, &p, || set_own_thread_priority(true)) {
+                    BOOSTS.fetch_add(1, Ordering::Relaxed);
                     lowest = None;
                 }
-                if lowest != Some(low) {
-                    lowest = Some(low);
-                    let priority = if low { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
+                let low = !HOLD.load(Ordering::Relaxed) || (of_rest && DRAWN_RELEASED.load(Ordering::Relaxed));
+                lowest = set_own_priority(prio_lock, prio_mark, lowest, low, |is_low| {
+                    let priority = if is_low { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
                     // SAFETY: as above.
                     unsafe {
                         let _ = SetThreadPriority(GetCurrentThread(), priority);
                     }
-                }
-                if low {
-                    p.maker.store(i + 1, Ordering::Relaxed);
-                }
+                });
                 let began = Instant::now();
                 BUSY.fetch_add(1, Ordering::Relaxed);
                 {
+                    let _making = Making::new(&p.maker, worker_id(i));
                     let _compile = Compile::begin(slot, &p);
                     p.make();
                 }
                 BUSY.fetch_sub(1, Ordering::Relaxed);
-                p.maker.store(0, Ordering::Relaxed);
+                lowest = after_made(prio_lock, prio_mark, lowest);
                 let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                 WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                 WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
@@ -2033,6 +2075,30 @@ fn compiler_guard_enabled(env_val: Option<&str>, rdna2: bool) -> bool {
         Some(v) if v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => false,
         Some(v) if !v.is_empty() => true,
         _ => rdna2,
+    }
+}
+
+/// Opts a pipeline compile worker out of Windows 11 EcoQoS thread power
+/// throttling so unfocused/Alt-Tabbed pipeline builds keep full CPU clocks.
+fn disable_worker_power_throttling() {
+    // SAFETY: plain call on our own thread; `state` outlives the call.
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
+            ThreadPowerThrottling,
+        };
+        let state = THREAD_POWER_THROTTLING_STATE {
+            Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: 0,
+        };
+        let _ = SetThreadInformation(
+            GetCurrentThread(),
+            ThreadPowerThrottling,
+            (&raw const state).cast(),
+            size_of_val(&state) as u32,
+        );
     }
 }
 
@@ -2281,6 +2347,147 @@ fn lost(slot: usize) {
         if !spawn_worker(slot % total, total) {
             tracing::warn!("no worker to take the place of the one the compiler crashed under");
         }
+    }
+}
+
+const BOOSTABLE: usize = 64;
+static WORKER_HANDLES: [AtomicUsize; BOOSTABLE] = [const { AtomicUsize::new(0) }; BOOSTABLE];
+const BOOST_NONE: u8 = 0;
+const BOOST_CHECKING: u8 = 1;
+const BOOST_RAISED: u8 = 2;
+static BOOSTED: [AtomicU8; BOOSTABLE] = [const { AtomicU8::new(BOOST_NONE) }; BOOSTABLE];
+static PRIORITY_LOCKS: [Mutex<()>; BOOSTABLE] = [const { Mutex::new(()) }; BOOSTABLE];
+static BOOSTS: AtomicU64 = AtomicU64::new(0);
+
+fn worker_id(i: usize) -> u32 {
+    u32::try_from(i + 1).unwrap_or(u32::MAX)
+}
+
+fn set_own_thread_priority(normal: bool) -> bool {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+    };
+    let priority = if normal { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
+    // SAFETY: a plain call on our own thread's pseudo handle.
+    unsafe { SetThreadPriority(GetCurrentThread(), priority) != 0 }
+}
+
+fn register_worker(i: usize) {
+    use windows_sys::Win32::Foundation::{DuplicateHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentThread, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
+    };
+    let Some(slot) = WORKER_HANDLES.get(i) else { return };
+    let mut handle: HANDLE = std::ptr::null_mut();
+    // SAFETY: duplicates this thread's pseudo handle into a real one for this process.
+    let duplicated = unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            GetCurrentThread(),
+            GetCurrentProcess(),
+            &mut handle,
+            THREAD_SET_LIMITED_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION,
+            0,
+            0,
+        )
+    } != 0;
+    if duplicated {
+        slot.store(handle as usize, Ordering::Release);
+    }
+}
+
+fn boost_target(maker: u32, made: bool) -> Option<usize> {
+    let i = usize::try_from(maker).ok()?.checked_sub(1)?;
+    (!made && i < BOOSTABLE).then_some(i)
+}
+
+fn raise_marked(
+    lock: &Mutex<()>,
+    mark: &AtomicU8,
+    still_making: impl FnOnce() -> bool,
+    raise: impl FnOnce() -> bool,
+) -> bool {
+    if mark.load(Ordering::Acquire) == BOOST_RAISED {
+        return false;
+    }
+    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if mark.load(Ordering::Relaxed) == BOOST_RAISED {
+        return false;
+    }
+    mark.store(BOOST_CHECKING, Ordering::SeqCst);
+    if still_making() && raise() {
+        mark.store(BOOST_RAISED, Ordering::SeqCst);
+        return true;
+    }
+    mark.store(BOOST_NONE, Ordering::SeqCst);
+    false
+}
+
+fn after_made(lock: &Mutex<()>, mark: &AtomicU8, raised: Option<bool>) -> Option<bool> {
+    if mark.load(Ordering::SeqCst) == BOOST_NONE {
+        return raised;
+    }
+    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if mark.swap(BOOST_NONE, Ordering::SeqCst) == BOOST_RAISED { None } else { raised }
+}
+
+fn set_own_priority(
+    lock: &Mutex<()>,
+    mark: &AtomicU8,
+    raised: Option<bool>,
+    want: bool,
+    set: impl FnOnce(bool),
+) -> Option<bool> {
+    if raised == Some(want) {
+        return raised;
+    }
+    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if mark.load(Ordering::Relaxed) == BOOST_RAISED {
+        return raised;
+    }
+    set(want);
+    Some(want)
+}
+
+fn boost_on_pop(lock: &Mutex<()>, mark: &AtomicU8, p: &Pending, raise: impl FnOnce() -> bool) -> bool {
+    p.asked.load(Ordering::Relaxed) != u64::MAX && raise_marked(lock, mark, || true, raise)
+}
+
+fn boost_maker_in(p: &Pending, locks: &[Mutex<()>], marks: &[AtomicU8], raise: impl FnOnce(usize) -> bool) -> bool {
+    let target = || boost_target(p.maker.load(Ordering::SeqCst), p.made.get().is_some());
+    let Some(i) = target() else { return false };
+    let (Some(lock), Some(mark)) = (locks.get(i), marks.get(i)) else { return false };
+    raise_marked(lock, mark, || target() == Some(i), || raise(i))
+}
+
+fn boost_maker(p: &Pending) {
+    let raised = boost_maker_in(p, &PRIORITY_LOCKS, &BOOSTED, |i| {
+        let handle = WORKER_HANDLES[i].load(Ordering::Acquire);
+        handle != 0
+            && unsafe {
+                use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
+                SetThreadPriority(handle as windows_sys::Win32::Foundation::HANDLE, THREAD_PRIORITY_NORMAL) != 0
+            }
+    });
+    if raised {
+        BOOSTS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+struct Making<'a> {
+    slot: &'a AtomicU32,
+    id: u32,
+}
+
+impl<'a> Making<'a> {
+    fn new(slot: &'a AtomicU32, id: u32) -> Self {
+        Self { slot, id }
+    }
+}
+
+impl Drop for Making<'_> {
+    fn drop(&mut self) {
+        let _ = self.slot.compare_exchange(self.id, 0, Ordering::SeqCst, Ordering::SeqCst);
     }
 }
 

@@ -38,11 +38,15 @@
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
-use std::collections::{BTreeMap, HashMap};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicU64, AtomicUsize,
+    Ordering::{AcqRel, Acquire, Relaxed},
+};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -69,6 +73,12 @@ pub(crate) fn dir() -> Option<&'static PathBuf> {
 /// Ensures the Windows pipeline blob and replay list cache belong to the
 /// current runtime build, shader config, Agility SDK, GPU, and driver so
 /// stale `D3D12_CACHED_PIPELINE_STATE` blobs never crash driver compilation.
+static DISK_INDEX: OnceLock<DiskIndex> = OnceLock::new();
+
+fn disk_index(dir: &Path) -> &'static DiskIndex {
+    DISK_INDEX.get_or_init(|| DiskIndex::scan(dir))
+}
+
 pub(super) fn ensure_valid_stamp() {
     static CHECKED: OnceLock<()> = OnceLock::new();
     let Some(dir) = DIR.get() else { return };
@@ -183,6 +193,8 @@ fn vkd3d_host() -> Option<&'static str> {
 /// Appends the title's creations the list on disk lacks
 /// (`super::created::save`), and says so.
 pub(crate) fn save_created() {
+    static CREATED_SAVE_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = CREATED_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     match super::created::save() {
         Some(Ok((new, listed))) if new > 0 => {
             tracing::debug!(new, listed, "pipeline creations: listed for the next start")
@@ -218,22 +230,68 @@ const APP_CACHE: &str = "pipeline_library_app_cache";
 /// data and the pipeline's SPIR-V (`vkd3d_serialize_pipeline_state`).
 /// vkd3d-proton reads `VKD3D_CONFIG` once, when the first
 /// device is made, from this process's environment.
+/// The option of vkd3d-proton's `VKD3D_CONFIG` that disables its default
+/// per-handle `DescriptorHeapSize` UBO clamp (`device_workarounds` /
+/// `vkd3d_bindless_state_init`): `larp-shader` already clamps every heap index
+/// against [`larp_shader::emit::set_view_heap_limit`] (or `2047` for samplers)
+/// at translation time, so the extra vkd3d clamp is redundant on every handle.
+const NO_DEFAULT_HEAP_ROBUSTNESS: &str = "no_default_heap_robustness";
+
+/// Explicit opt-in option in `VKD3D_CONFIG` that re-enables vkd3d-proton's
+/// descriptor-heap robustness if a caller asked for it explicitly.
+const DESCRIPTOR_HEAP_ROBUSTNESS: &str = "descriptor_heap_robustness";
+
+fn parse_no_heap_robustness(value: Option<&str>) -> bool {
+    !matches!(value.map(str::trim), Some("0" | "off" | "false" | "no"))
+}
+
+fn merged_vkd3d_config(current: &str, want_app_cache: bool, want_no_heap_robustness: bool) -> Option<String> {
+    let has = |opt: &str| current.split([',', ';']).any(|o| o.trim() == opt);
+    let mut parts: Vec<&str> = if current.trim().is_empty() {
+        Vec::new()
+    } else {
+        vec![current.trim()]
+    };
+    let mut added = false;
+    if want_app_cache && !has(APP_CACHE) {
+        parts.push(APP_CACHE);
+        added = true;
+    }
+    if want_no_heap_robustness
+        && !has(NO_DEFAULT_HEAP_ROBUSTNESS)
+        && !has(DESCRIPTOR_HEAP_ROBUSTNESS)
+    {
+        parts.push(NO_DEFAULT_HEAP_ROBUSTNESS);
+        added = true;
+    }
+    added.then(|| parts.join(","))
+}
+
+/// Called before the host device is made: under Wine (vkd3d-proton), configures
+/// `VKD3D_CONFIG` for application pipeline-library caching (when pipelines are
+/// kept on disk) and `no_default_heap_robustness` (unless opted out via
+/// `LARP_VKD3D_NO_HEAP_ROBUSTNESS=0` or explicit `descriptor_heap_robustness`).
+///
+/// vkd3d-proton reads `VKD3D_CONFIG` once, when the first
+/// device is made, from this process's environment.
 pub(crate) fn prepare_host() {
-    if DIR.get().is_none() || !crate::host::on_wine() {
+    if !crate::host::on_wine() {
         return;
     }
-    let config = std::env::var("VKD3D_CONFIG").unwrap_or_default();
-    if config.split([',', ';']).any(|o| o.trim() == APP_CACHE) {
+    let want_app_cache = DIR.get().is_some();
+    let want_no_heap_robustness =
+        parse_no_heap_robustness(std::env::var("LARP_VKD3D_NO_HEAP_ROBUSTNESS").ok().as_deref());
+    let current = std::env::var("VKD3D_CONFIG").unwrap_or_default();
+    let Some(config) = merged_vkd3d_config(&current, want_app_cache, want_no_heap_robustness) else {
         return;
-    }
-    let config = if config.trim().is_empty() { APP_CACHE.to_owned() } else { format!("{config},{APP_CACHE}") };
+    };
     // SAFETY: on Windows the standard library sets the variable under its
     // own lock with SetEnvironmentVariableW, which is safe to call while
     // other threads run; nothing holds a pointer into the environment.
     unsafe { std::env::set_var("VKD3D_CONFIG", &config) };
     tracing::info!(
         config,
-        "vkd3d-proton: keeps compiled pipelines in their cached blobs, not in a cache of its own"
+        "vkd3d-proton: configured host runtime options in VKD3D_CONFIG"
     );
 }
 
@@ -339,6 +397,115 @@ fn header(blob: &[u8]) -> [u8; HEADER] {
     header
 }
 
+fn validated_payload(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.len() <= HEADER || &bytes[..8] != TAG {
+        return None;
+    }
+    let payload = &bytes[HEADER..];
+    let expected = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+    (expected == payload.len() as u64
+        && bytes[16..HEADER] == blake3::hash(payload).as_bytes()[..16])
+        .then_some(payload)
+}
+
+fn hex_pair(pair: &[u8; 2]) -> Option<u8> {
+    let digit = |b: u8| char::from(b).to_digit(16).map(|n| n as u8);
+    Some((digit(pair[0])? << 4) | digit(pair[1])?)
+}
+
+fn parse_hex<const N: usize>(hex: &str) -> Option<[u8; N]> {
+    let (pairs, remainder) = hex.as_bytes().as_chunks::<2>();
+    if pairs.len() != N || !remainder.is_empty() {
+        return None;
+    }
+    let mut bytes = [0; N];
+    for (byte, pair) in bytes.iter_mut().zip(pairs) {
+        *byte = hex_pair(pair)?;
+    }
+    Some(bytes)
+}
+
+/// The 256 pipeline key prefixes. The scan records candidate files from
+/// directory metadata; a normal load verifies the header and payload hash.
+struct DiskIndex([RwLock<HashSet<[u8; 16]>>; 256]);
+
+impl DiskIndex {
+    fn scan(dir: &Path) -> Self {
+        let index = Self(std::array::from_fn(|_| RwLock::new(HashSet::new())));
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return index;
+        };
+        let buckets: Vec<_> = entries
+            .flatten()
+            .filter_map(|entry| {
+                if !entry.file_type().ok()?.is_dir() {
+                    return None;
+                }
+                let [prefix] = parse_hex(entry.file_name().to_str()?)?;
+                Some((prefix, entry.path()))
+            })
+            .collect();
+
+        let next = AtomicUsize::new(0);
+        let scan_buckets = || {
+            while let Some((prefix, path)) = buckets.get(next.fetch_add(1, Relaxed)) {
+                let Ok(entries) = std::fs::read_dir(path) else {
+                    continue;
+                };
+                let keys: Vec<_> = entries
+                    .flatten()
+                    .filter_map(|entry| {
+                        let name = entry.file_name();
+                        let suffix: [u8; 15] = parse_hex(name.to_str()?)?;
+                        if !entry
+                            .metadata()
+                            .is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
+                        {
+                            return None;
+                        }
+                        let mut key = [0; 16];
+                        key[0] = *prefix;
+                        key[1..].copy_from_slice(&suffix);
+                        Some(key)
+                    })
+                    .collect();
+                index.0[usize::from(*prefix)]
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend(keys);
+            }
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..buckets.len().min(8) {
+                let _ = std::thread::Builder::new().spawn_scoped(scope, &scan_buckets);
+            }
+            scan_buckets();
+        });
+        index
+    }
+
+    fn contains(&self, key: &[u8; 16]) -> bool {
+        self.0[usize::from(key[0])]
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(key)
+    }
+
+    fn insert(&self, key: [u8; 16]) {
+        self.0[usize::from(key[0])]
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key);
+    }
+
+    fn remove(&self, key: &[u8; 16]) {
+        self.0[usize::from(key[0])]
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+    }
+}
+
 thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
@@ -371,7 +538,11 @@ fn on_disk(name: &str) -> bool {
     if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
         return true;
     }
-    entries().is_some_and(|dir| std::fs::metadata(path_of(&dir, name)).is_ok_and(|m| m.len() > HEADER as u64))
+    let Some(dir) = entries() else { return false };
+    if let Some(key) = parse_hex(name) {
+        return disk_index(&dir).contains(&key);
+    }
+    std::fs::metadata(path_of(&dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
 }
 
 /// What [`read`] found for a pipeline.
@@ -401,7 +572,14 @@ fn read(name: &str) -> Found {
                 && &bytes[..8] == TAG
                 && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
                 && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
-            if whole { Found::Blob(Arc::from(&bytes[HEADER..])) } else { Found::Damaged }
+            if whole {
+                Found::Blob(Arc::from(&bytes[HEADER..]))
+            } else {
+                if let (Some(index), Some(key)) = (DISK_INDEX.get(), parse_hex(name)) {
+                    index.remove(&key);
+                }
+                Found::Damaged
+            }
         }
     };
     COUNTS.read.add(began.elapsed());
@@ -527,6 +705,9 @@ pub(crate) fn pipeline(
                     return Ok(pso);
                 }
                 Err(e) => {
+                    if let Some(store) = store {
+                        store.invalidate_indexed(name);
+                    }
                     let first = {
                         let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
                         let first = refused.is_empty();
@@ -546,10 +727,16 @@ pub(crate) fn pipeline(
             }
         }
         Found::Absent => {
+            if let Some(store) = store {
+                store.invalidate_indexed(name);
+            }
             COUNTS.absent.fetch_add(1, Relaxed);
             ("no blob".to_owned(), false)
         }
         Found::Damaged => {
+            if let Some(store) = store {
+                store.invalidate_indexed(name);
+            }
             COUNTS.damaged.fetch_add(1, Relaxed);
             ("its blob damaged".to_owned(), true)
         }
@@ -625,7 +812,7 @@ fn forget(name: &str) {
     COUNTS.queue.fetch_sub(1, Relaxed);
 }
 
-/// Sends `job` to the writer, started on first use; whether it went.
+/// Sends `job` to the writer, starting it on first use.
 fn send(job: Job) -> bool {
     static WRITER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
     let writer = WRITER.get_or_init(|| {
@@ -653,14 +840,14 @@ fn send(job: Job) -> bool {
         match spawned {
             Ok(_) => Some(Mutex::new(sender)),
             Err(e) => {
-                tracing::warn!(error = %e, "pipeline blobs: no thread to write them, pipelines are not kept");
+                tracing::warn!(error = %e, "pipeline blobs: writer thread did not start");
                 None
             }
         }
     });
     writer
         .as_ref()
-        .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
+        .is_some_and(|w| w.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
 }
 
 /// Writes the entry named `name` (the writer's thread): to a temporary
@@ -669,7 +856,12 @@ fn write(name: &str, blob: &[u8], replace: bool) {
     let Some(dir) = entries() else { return };
     let _zone = larp_tracy::zone!("pipeline blob: write");
     let path = path_of(&dir, name);
+    let index = DISK_INDEX.get();
+    let key = parse_hex(name);
     if !replace && path.is_file() {
+        if let (Some(index), Some(key)) = (index, key) {
+            index.insert(key);
+        }
         return;
     }
     let began = Instant::now();
@@ -687,6 +879,9 @@ fn write(name: &str, blob: &[u8], replace: bool) {
     COUNTS.write.add(began.elapsed());
     match written {
         Ok(()) => {
+            if let (Some(index), Some(key)) = (index, key) {
+                index.insert(key);
+            }
             COUNTS.written.fetch_add(1, Relaxed);
             COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
         }
@@ -722,10 +917,14 @@ pub(crate) fn save_soon() {
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written, then says the counts.
 pub(crate) fn end() {
-    let began = Instant::now();
-    while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let (lock, done) = &FLUSH;
+    let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    drop(
+        done.wait_timeout_while(held, Duration::from_secs(2), |_| {
+            COUNTS.queue.load(Acquire) > 0
+        })
+        .unwrap_or_else(|e| e.into_inner()),
+    );
     say("the end");
 }
 
@@ -779,4 +978,41 @@ fn say(at: &str) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
     say("the diagnostics report");
+}
+
+#[cfg(test)]
+mod vkd3d_config_tests {
+    use super::{merged_vkd3d_config, parse_no_heap_robustness};
+
+    #[test]
+    fn merged_vkd3d_config_appends_missing_and_respects_opt_out() {
+        assert_eq!(
+            merged_vkd3d_config("", true, true).as_deref(),
+            Some("pipeline_library_app_cache,no_default_heap_robustness")
+        );
+        assert_eq!(
+            merged_vkd3d_config("", false, true).as_deref(),
+            Some("no_default_heap_robustness")
+        );
+        assert_eq!(
+            merged_vkd3d_config("fault;pipeline_library_app_cache", true, true).as_deref(),
+            Some("fault;pipeline_library_app_cache,no_default_heap_robustness")
+        );
+        assert_eq!(
+            merged_vkd3d_config("pipeline_library_app_cache,no_default_heap_robustness", true, true),
+            None
+        );
+        assert_eq!(
+            merged_vkd3d_config("descriptor_heap_robustness", true, true).as_deref(),
+            Some("descriptor_heap_robustness,pipeline_library_app_cache")
+        );
+        assert_eq!(
+            merged_vkd3d_config("descriptor_heap_robustness", false, true),
+            None
+        );
+        assert!(parse_no_heap_robustness(None));
+        assert!(parse_no_heap_robustness(Some("1")));
+        assert!(!parse_no_heap_robustness(Some("0")));
+        assert!(!parse_no_heap_robustness(Some("off")));
+    }
 }
