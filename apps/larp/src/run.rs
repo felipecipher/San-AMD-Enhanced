@@ -205,6 +205,7 @@ pub fn run(
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
+    crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     // The stuck weather (the `weather_fix` option, build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
@@ -219,6 +220,11 @@ pub fn run(
     // Mouse and keyboard (`LARP_MNK=1`): the mouse camera hook, before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mousehook::install(image.base()) };
+    // Direct RAGE 9 CPU optimizations (per-thread L1 PSO cache, CAS->lock add,
+    // 0x4d9f200 div4->shr2, fast tanf, AVX2 scan; gated by `LARP_RAGE_OPT` and
+    // individual `LARP_*` env vars).
+    // SAFETY: mapped title image; no title thread runs yet.
+    unsafe { crate::rage_opt::install(image.base(), image.info()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

@@ -60,6 +60,9 @@ pub(crate) struct Shadow {
     host_shape: std::sync::OnceLock<(u64, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS)>,
     data: *mut u8,
     gpu: u64,
+    /// Cached `buffer.GetGPUVirtualAddress()` so callers compute offsets into
+    /// `buffer` without a per-bind COM virtual call.
+    buffer_gpu: u64,
     /// Where the title buffer starts and how long it is.
     start: u64,
     len: u64,
@@ -137,6 +140,8 @@ pub(crate) struct Shadow {
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
     readback: Option<Arc<crate::copyback::readbacks::Readback>>,
+    /// Standing PC-memory slab piece (`crate::copyslab`), returned on drop.
+    slab: Option<crate::copyslab::Slab>,
     /// What the copy holds of final ranges (streamed chunks, the
     /// write-combined heap's buffers), and at which generation
     /// (`crate::finals`).
@@ -674,14 +679,44 @@ fn store_runs(start: usize, bytes: &[u8], runs: &[(usize, usize)]) -> usize {
     let (Some(&(first, _)), Some(&(last, n))) = (runs.first(), runs.last()) else {
         return 0;
     };
-    crate::watch::our_write(start + first, last + n - first, || {
-        for &(a, n) in runs {
-            crate::host::write_mapped((start + a) as *mut u8, bytes[a..a + n].as_ptr(), n);
+    let span_start = start + first;
+    let span_len = last + n - first;
+    // Install `safecopy`'s VEH backstop and hold off concurrent remaps BEFORE
+    // `watch::our_write` may acquire `GUARDS`.
+    crate::safecopy::ensure_installed();
+    let in_heap = crate::regions::in_committed_heap(span_start, span_len);
+    let _reading = (!in_heap).then(|| crate::watch::title_memory_reading_now(span_start, span_len)).flatten();
+    crate::watch::our_write(span_start, span_len, || {
+        if in_heap {
+            // Committed title heap: always PAGE_READWRITE and never remapped.
+            for &(a, n) in runs {
+                // SAFETY: `bytes[a..a + n]` is a valid slice and `[start + a, start + a + n)`
+                // lies inside a committed writable title heap.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes[a..a + n].as_ptr(), (start + a) as *mut u8, n);
+                }
+            }
+        } else if _reading.is_some() {
+            // View memory whose guards `our_write` just opened while remaps are held off:
+            // write in place via VEH-protected copy (~5 ns/run instead of a kernel
+            // `NtWriteVirtualMemory` syscall per run), falling back to `write_mapped` on any
+            // unexpected unmapped/read-only page.
+            for &(a, n) in runs {
+                let dst = (start + a) as *mut u8;
+                let src = bytes[a..a + n].as_ptr();
+                if !crate::safecopy::write_in_place(dst, src, n) {
+                    crate::host::write_mapped(dst, src, n);
+                }
+            }
+        } else {
+            for &(a, n) in runs {
+                crate::host::write_mapped((start + a) as *mut u8, bytes[a..a + n].as_ptr(), n);
+            }
         }
     });
     let stored: usize = runs.iter().map(|&(_, n)| n).sum();
     #[cfg(feature = "diagnostics")]
-    for (count, v) in STORED.iter().zip([1, runs.len(), last + n - first, stored]) {
+    for (count, v) in STORED.iter().zip([1, runs.len(), span_len, stored]) {
         count.fetch_add(v as u64, Ordering::Relaxed);
     }
     stored
@@ -814,6 +849,9 @@ const PIECE: usize = 64 << 10;
 // own copies write title memory and not the copy, and the card runs the
 // lists only afterwards).
 
+mod wide_small;
+pub(crate) use wide_small::Work;
+
 type Job = Box<dyn FnOnce() + Send>;
 
 /// Threads kept for [`wide`]: what they are to do, a batch to each call
@@ -826,10 +864,12 @@ struct Workers {
 /// The jobs of one call of [`wide`] not yet taken: the call's number and
 /// the jobs.
 struct WideBatch {
+    #[cfg(feature = "diagnostics")]
     id: u64,
     jobs: std::collections::VecDeque<Job>,
 }
 
+#[cfg(feature = "diagnostics")]
 thread_local! {
     /// This thread's calls of [`wide`] are counted apart ([`wide_behind`]).
     static WIDE_BEHIND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -838,6 +878,7 @@ thread_local! {
 /// The calling thread's calls of [`wide`] are counted apart from the
 /// submitting side's ([`WIDE_POOL`]: the thread that lands flights).
 pub(crate) fn wide_behind() {
+    #[cfg(feature = "diagnostics")]
     WIDE_BEHIND.with(|b| b.set(true));
 }
 
@@ -846,6 +887,7 @@ pub(crate) fn wide_behind() {
 /// time those callers waited for the kept threads after their own jobs;
 /// the same for calls from behind ([`wide_behind`]); jobs of another call
 /// run by a caller.
+#[cfg(feature = "diagnostics")]
 static WIDE_POOL: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// [`WIDE_POOL`], taken.
@@ -862,6 +904,12 @@ fn next_job(batches: &mut Vec<WideBatch>) -> Option<Job> {
     job
 }
 
+fn wide_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(4, |n| n.get() / 4)
+        .clamp(2, 6)
+}
+
 fn workers() -> &'static Workers {
     static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -870,7 +918,7 @@ fn workers() -> &'static Workers {
         more: std::sync::Condvar::new(),
     });
     STARTED.call_once(|| {
-        let n = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6);
+        let n = wide_threads();
         for i in 0..n {
             let _ = std::thread::Builder::new().name(format!("larp-wide-{i}")).spawn(move || {
                 crate::host::frame_thread();
@@ -895,20 +943,33 @@ fn workers() -> &'static Workers {
     workers
 }
 
-/// Runs `jobs` on the kept threads and on this one, and returns when all
-/// of them are done. The jobs copy and compare memory; they do not panic.
-fn wide(jobs: Vec<Job>) {
+/// Runs `jobs` (about `work` in all) on the kept threads and on this one,
+/// and returns when all of them are done. The jobs copy and compare memory;
+/// they do not panic. With `LARP_WIDE_SMALL` (default ON), work below the
+/// fan-out threshold runs inline and larger work wakes only as many helpers
+/// as the estimate justifies.
+fn wide(work: Work, jobs: Vec<Job>) {
+    wide_with(wide_small::on(), work, jobs);
+}
+
+fn wide_with(small: bool, work: Work, jobs: Vec<Job>) {
     let _zone = larp_tracy::zone!("refreshes spread over threads");
-    if jobs.len() < 2 {
+    let threads = wide_threads();
+    let wide_small::Plan::Wake(wake) = wide_small::plan(small, work, jobs.len(), threads) else {
         for job in jobs {
             job();
         }
         return;
-    }
-    static CALLS: AtomicU64 = AtomicU64::new(0);
-    let id = CALLS.fetch_add(1, Ordering::Relaxed);
-    let behind = WIDE_BEHIND.with(|b| b.get());
-    let started = std::time::Instant::now();
+    };
+    #[cfg(feature = "diagnostics")]
+    let (id, behind, started) = {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        (
+            CALLS.fetch_add(1, Ordering::Relaxed),
+            WIDE_BEHIND.with(|b| b.get()),
+            std::time::Instant::now(),
+        )
+    };
     let workers = workers();
     let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
     {
@@ -927,15 +988,23 @@ fn wide(jobs: Vec<Job>) {
                 }) as Job
             })
             .collect();
-        queue.push(WideBatch { id, jobs });
+        queue.push(WideBatch {
+            #[cfg(feature = "diagnostics")]
+            id,
+            jobs,
+        });
     }
-    workers.more.notify_all();
+    for _ in 0..wake {
+        workers.more.notify_one();
+    }
     loop {
         let job = {
             let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
             // Whatever is at the head of the line.
+            #[cfg(feature = "diagnostics")]
             let foreign = queue.iter().position(|b| !b.jobs.is_empty()).is_some_and(|i| queue[i].id != id);
             let job = next_job(&mut queue);
+            #[cfg(feature = "diagnostics")]
             if foreign && job.is_some() {
                 WIDE_POOL[6].fetch_add(1, Ordering::Relaxed);
             }
@@ -949,6 +1018,7 @@ fn wide(jobs: Vec<Job>) {
             None => break,
         }
     }
+    #[cfg(feature = "diagnostics")]
     let ran = started.elapsed();
     let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
     let _noted = crate::stall::doing(crate::stall::Doing::WideWait, *n as u64);
@@ -956,16 +1026,19 @@ fn wide(jobs: Vec<Job>) {
         n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
     }
     drop(n);
-    let at = if behind { 3 } else { 0 };
-    WIDE_POOL[at].fetch_add(1, Ordering::Relaxed);
-    WIDE_POOL[at + 1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-    WIDE_POOL[at + 2].fetch_add(started.elapsed().saturating_sub(ran).as_micros() as u64, Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    {
+        let at = if behind { 3 } else { 0 };
+        WIDE_POOL[at].fetch_add(1, Ordering::Relaxed);
+        WIDE_POOL[at + 1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        WIDE_POOL[at + 2].fetch_add(started.elapsed().saturating_sub(ran).as_micros() as u64, Ordering::Relaxed);
+    }
 }
 
 /// [`wide`], for the host's own work on host copies (a submission's
 /// refreshes, the merge of what shaders wrote to card copies).
-pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
-    wide(jobs);
+pub(crate) fn wide_run(work: Work, jobs: Vec<Box<dyn FnOnce() + Send>>) {
+    wide(work, jobs);
 }
 
 /// About this many bytes to a piece of work for [`wide`].
@@ -988,7 +1061,8 @@ pub(crate) fn take_snapshots() {
     let _timed = Timed(std::time::Instant::now(), 9);
     #[cfg(feature = "diagnostics")]
     SNAP_STATS[8].fetch_add(1, Ordering::Relaxed);
-    wide(copy_jobs(snaps));
+    let work = Work::bytes(snaps.len(), snaps.iter().map(|s| s.2).sum());
+    wide(work, copy_jobs(snaps));
 }
 
 /// Diagnostics, since the last frame-rate line: refreshes around declared
@@ -1165,6 +1239,7 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
         }));
     };
     let count = scans.len();
+    let work = Work::bytes(count, scans.iter().map(|s| s.4.saturating_sub(s.3)).sum());
     for (which, (data, before, start, from, to)) in scans.into_iter().enumerate() {
         let (mut at, mut place) = (from, 0);
         while at < to {
@@ -1188,7 +1263,7 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
         }
     }
     flush(&mut group, &mut jobs);
-    wide(jobs);
+    wide(work, jobs);
     let mut found = std::mem::take(&mut *found.lock().unwrap_or_else(|e| e.into_inner()));
     found.sort_unstable_by_key(|f| (f.0, f.1));
     let mut out = vec![Vec::new(); count];
@@ -1450,6 +1525,9 @@ pub(crate) fn uploaded_copies() -> [u64; 2] {
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        if let Some(slab) = self.slab.take() {
+            crate::copyslab::give_back(slab);
+        }
         // Never counted (`Shadow::pieces`).
         if self.pieces {
             return;
@@ -1822,6 +1900,14 @@ impl Shadow {
         address - self.start
     }
 
+    /// Byte offset of a title address from the start of `self.buffer`
+    /// (`self.gpu(address) - self.buffer.GetGPUVirtualAddress()`), without a
+    /// COM virtual call.
+    #[inline]
+    pub(crate) fn buffer_offset(&self, address: u64) -> u64 {
+        self.gpu(address) - self.buffer_gpu
+    }
+
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset. `ask`: who asks,
     /// and what the title declared (diagnostics, `crate::askwhy`).
@@ -1926,6 +2012,8 @@ impl Shadow {
 
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
+        // SAFETY: a live buffer.
+        let buffer_gpu = unsafe { buffer.GetGPUVirtualAddress() };
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
         Shadow {
@@ -1933,6 +2021,7 @@ impl Shadow {
             host_shape: std::sync::OnceLock::new(),
             data,
             gpu,
+            buffer_gpu,
             start,
             len,
             copied: Mutex::new(vec![0; pages as usize]),
@@ -1960,6 +2049,7 @@ impl Shadow {
             lines: None,
             uploaded: None,
             readback: None,
+            slab: None,
             held: Default::default(),
         }
     }
@@ -3837,8 +3927,45 @@ static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
     sends: Vec::new(),
     staging: crate::staging::Staging::new("upload memory of buffer objects and taken buffers", crate::bufobj::upload_memory),
 });
+
+#[repr(align(64))]
+struct AlignedBool(std::sync::atomic::AtomicBool);
+
+impl std::ops::Deref for AlignedBool {
+    type Target = std::sync::atomic::AtomicBool;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 /// Whether [`OWNED_SENDS`] may hold any (asked at every submission).
-static OWNED_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Isolated on its own cache line away from [`OWNED_UPLOADS`].
+static OWNED_WAITING: AlignedBool = AlignedBool(std::sync::atomic::AtomicBool::new(false));
+static OWNED_EPOCH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static OWNED_IN_FLIGHT: [std::sync::atomic::AtomicUsize; 2] = [
+    std::sync::atomic::AtomicUsize::new(0),
+    std::sync::atomic::AtomicUsize::new(0),
+];
+static OWNED_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static OWNED_WAIT_MTX: Mutex<()> = Mutex::new(());
+static OWNED_WAIT_CV: std::sync::Condvar = std::sync::Condvar::new();
+static OWNED_DRAIN_LOCK: Mutex<()> = Mutex::new(());
+
+#[inline]
+fn owned_wait_in_flight(epoch: usize) {
+    if OWNED_IN_FLIGHT[epoch].load(Ordering::Acquire) == 0 {
+        return;
+    }
+    OWNED_WAITERS.fetch_add(1, Ordering::SeqCst);
+    let mut guard = OWNED_WAIT_MTX.lock().unwrap_or_else(|e| e.into_inner());
+    while OWNED_IN_FLIGHT[epoch].load(Ordering::SeqCst) != 0 {
+        guard = OWNED_WAIT_CV.wait(guard).unwrap_or_else(|e| e.into_inner());
+    }
+    drop(guard);
+    OWNED_WAITERS.fetch_sub(1, Ordering::SeqCst);
+}
 
 /// Uploads of taken buffers' bytes since the start, by [`Upload`]: count
 /// and bytes each, then those that found no upload buffer.
@@ -4545,6 +4672,17 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             (key, Seen::of(entry), plan)
         };
         let bytes = seen.end - key.0;
+        // `LARP_ONE_MAKER`: deduplicate concurrent copy creation for the same
+        // buffer across recording threads (`Plan::Fed` has its own lock).
+        let _maker = if matches!(plan, Plan::Fed(..)) {
+            None
+        } else {
+            let object = seen.object.as_ref().map_or(0, |o| Arc::as_ptr(o) as usize);
+            match crate::copyslab::turn(key.0, seen.end, object, seen.in_class) {
+                crate::copyslab::Turn::Make(guard) => guard,
+                crate::copyslab::Turn::Waited => continue 'ask,
+            }
+        };
         // Made with no lock held.
         let copy = match plan {
             Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
@@ -4691,6 +4829,11 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
 /// see, the one in the PC's memory then the CPU's side ([`card_for`]).
 fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     let size = len.next_multiple_of(1 << 16);
+    if size < CARD_LEAST
+        && let Some(slab) = crate::copyslab::take(size)
+    {
+        return Some(slab_copy(start, len, slab));
+    }
     let (buffer, data) = host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?;
     crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
     let (buffer, card) = match card_for(size) {
@@ -4722,6 +4865,18 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     }
     shadow.card = card;
     Some(shadow)
+}
+
+fn slab_copy(start: u64, len: u64, slab: crate::copyslab::Slab) -> Shadow {
+    let buffer = slab.resource().clone();
+    let data = slab.data();
+    crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x} (slab)"));
+    // SAFETY: a live placed buffer from our standing slab heap.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    SMALL[0].fetch_add(1, Ordering::Relaxed);
+    shadow.slab = Some(slab);
+    shadow
 }
 
 /// An ask that no registered title buffer holds (`map`, the table as the

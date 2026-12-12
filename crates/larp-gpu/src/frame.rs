@@ -72,7 +72,7 @@ static INTERVAL_US: AtomicU64 = AtomicU64::new(0);
 static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// `LARP_EVEN_PACING=1`: frames begin at least one interval apart, never
-/// sooner to catch up (see [`wait`]). Off unless set. (Zelbrad/VIda-LARP 6426a77.)
+/// sooner to catch up (see [`wait`]). On by default (`0`/`false`/`off` disables).
 fn even_pacing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -82,6 +82,63 @@ fn even_pacing() -> bool {
         }
         on
     })
+}
+
+/// Live `frame_rate` override from F10 (`larp_hle::settings::asking`, issue #219):
+/// `(interval_us, until_frame)`. When the title commits a live `frame_rate` change,
+/// its `frame_settings_apply_display_q` reads the previous value and calls
+/// `SetFrameIntervalX` with the stale interval right before committing the new
+/// block. Applying the new interval immediately and correcting any stale
+/// `SetFrameIntervalX` during that commit window eliminates the 1-change lag.
+static LIVE_OVERRIDE_US: AtomicU64 = AtomicU64::new(0);
+static LIVE_OVERRIDE_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+/// Applies a live `frame_rate` cap from the layer's F10 settings menu immediately
+/// and shields the clock against the title's stale `SetFrameIntervalX` calls
+/// emitted during the same settings commit (#219).
+pub fn apply_live_fps(fps: Option<u32>) {
+    let Some(fps) = fps.filter(|&f| f > 0) else {
+        LIVE_OVERRIDE_US.store(0, Ordering::Relaxed);
+        LIVE_OVERRIDE_UNTIL.store(0, Ordering::Relaxed);
+        return;
+    };
+    let us = (1_000_000u64 + u64::from(fps) / 2) / u64::from(fps);
+    let until = FRAME.load(Ordering::Relaxed).saturating_add(4);
+    LIVE_OVERRIDE_US.store(us, Ordering::Relaxed);
+    LIVE_OVERRIDE_UNTIL.store(until, Ordering::Release);
+    let interval = Duration::from_micros(us);
+    tracing::info!(fps, ?interval, "frame interval: applied live frame_rate setting");
+    set_clock_interval(interval);
+}
+
+fn set_clock_interval(interval: Duration) {
+    // A new interval starts from now, after the last tick handed out.
+    let first = LAST
+        .iter()
+        .map(|t| t.load(Ordering::Relaxed))
+        .max()
+        .unwrap_or(0);
+    let mut guard = clock();
+    INTERVAL_US.store(interval.as_micros().max(1) as u64, Ordering::Relaxed);
+    *guard = Some(Clock {
+        start: Instant::now(),
+        interval,
+        first,
+    });
+}
+
+fn effective_interval_us(asked_us: u32) -> Duration {
+    let override_us = LIVE_OVERRIDE_US.load(Ordering::Relaxed);
+    if override_us != 0 && FRAME.load(Ordering::Relaxed) <= LIVE_OVERRIDE_UNTIL.load(Ordering::Acquire) {
+        return Duration::from_micros(override_us);
+    }
+    if override_us != 0 {
+        LIVE_OVERRIDE_US.store(0, Ordering::Relaxed);
+    }
+    match asked_us {
+        0 => SIXTIETH,
+        us => Duration::from_micros(u64::from(us)),
+    }
 }
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
@@ -98,24 +155,9 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = match length {
-        0 => SIXTIETH,
-        us => Duration::from_micros(u64::from(us)),
-    };
-    tracing::info!(?interval, "frame interval: asked by the title");
-    // A new interval starts from now, after the last tick handed out.
-    let first = LAST
-        .iter()
-        .map(|t| t.load(Ordering::Relaxed))
-        .max()
-        .unwrap_or(0);
-    let mut guard = clock();
-    INTERVAL_US.store(interval.as_micros().max(1) as u64, Ordering::Relaxed);
-    *guard = Some(Clock {
-        start: Instant::now(),
-        interval,
-        first,
-    });
+    let interval = effective_interval_us(length);
+    tracing::info!(?interval, asked_us = length, "frame interval: asked by the title");
+    set_clock_interval(interval);
     S_OK
 }
 
@@ -285,4 +327,25 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_fps_override_absorbs_stale_title_set_interval_during_commit() {
+        let saved_frame = FRAME.load(Ordering::Relaxed);
+        FRAME.store(100, Ordering::Relaxed);
+
+        apply_live_fps(Some(60));
+        assert_eq!(effective_interval_us(33_333), Duration::from_micros(16_667));
+        apply_live_fps(Some(30));
+        assert_eq!(effective_interval_us(16_667), Duration::from_micros(33_333));
+        FRAME.store(105, Ordering::Relaxed);
+        assert_eq!(effective_interval_us(25_000), Duration::from_micros(25_000));
+
+        apply_live_fps(None);
+        FRAME.store(saved_frame, Ordering::Relaxed);
+    }
 }

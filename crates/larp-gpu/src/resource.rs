@@ -412,14 +412,14 @@ pub(crate) fn twin_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted(this, true)?;
+    let (_, twin) = hosted_ref(this, true)?;
     #[cfg(feature = "diagnostics")]
-    if let Some(t) = &twin {
+    if let Some(t) = twin {
         t.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
     }
     // SAFETY: as in `host_resource`: the twin lives as long as the host
     // copy, which a depth texture keeps until the title releases it.
-    twin.map(|t| unsafe { &*std::ptr::from_ref(&t.colour.texture) })
+    twin.as_ref().map(|t| unsafe { &*std::ptr::from_ref(&t.colour.texture) })
 }
 
 /// The texture of the twin of the depth plane of `this`, a depth texture
@@ -430,8 +430,8 @@ pub(crate) fn twin_plane_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted(this, true)?;
-    let twin = twin?;
+    let (_, twin) = hosted_ref(this, true)?;
+    let twin = twin.as_ref()?;
     #[cfg(feature = "diagnostics")]
     if twin.plane.is_some() {
         twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1129,6 +1129,9 @@ pub(crate) struct HostTexture {
     layouts: std::sync::Mutex<Layouts>,
     /// Its mips, array slices (one for a volume) and planes.
     shape: [u32; 3],
+    /// Cached `(MipLevels.max(1), DepthOrArraySize.max(1))` from the host
+    /// texture's description, avoiding `GetDesc()` on every RTV bind.
+    view_bounds: (u32, u32),
     /// The bytes the host gives it.
     bytes: u64,
     /// The host texture's resource flags, as made (a description never
@@ -1186,11 +1189,11 @@ pub(crate) type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>
 /// with 12 GB. A title texture is memory the title has either way; its host
 /// copy is the card's.
 struct Hosted {
-    /// The host copy (and twin) once made (write-once; lock-free reads).
-    /// Taken out again only when the title releases the resource.
+    /// The host copy (and twin) once made (write-once; read lock-free on the
+    /// hot path). Taken out again only when the title releases the resource.
     made: std::sync::OnceLock<Made>,
-    /// Serializes one-time creation of `made` (not taken on steady-state reads).
-    make_lock: std::sync::Mutex<()>,
+    /// Serializes first-time creation into `made` (never acquired once set).
+    making: std::sync::Mutex<()>,
     /// The layout (a `D3D12_BARRIER_LAYOUT`; for a creation with a legacy
     /// state, the layout of that state) and clear value the title created
     /// the texture with.
@@ -1530,23 +1533,24 @@ pub(crate) fn host_waits(this: This) -> bool {
         && r.host.made.get().is_none()
 }
 
-/// The host side of title texture `this`: made now if it is not there and
-/// `make` says so. `None` for buffers and for textures the host refuses.
-fn hosted(this: This, make: bool) -> Option<Made> {
+/// Borrowed host side of title texture `this`: lock-free fast path once made,
+/// serialized creation on first use when `make` is true. `None` for buffers
+/// and for textures the host refuses.
+fn hosted_ref<'a>(this: This, make: bool) -> Option<&'a Made> {
     use std::sync::atomic::Ordering::Relaxed;
     let r = resource(this);
     if r.desc.dimension == BUFFER {
         return None;
     }
-    if let Some(m) = r.host.made.get() {
-        return Some(m.clone());
+    if let Some(made) = r.host.made.get() {
+        return Some(made);
     }
     if !make || r.host.refused.load(Relaxed) {
         return None;
     }
-    let _guard = r.host.make_lock.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(m) = r.host.made.get() {
-        return Some(m.clone());
+    let _guard = r.host.making.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(made) = r.host.made.get() {
+        return Some(made);
     }
     if r.host.refused.load(Relaxed) {
         return None;
@@ -1613,12 +1617,17 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     if r.host.evented.load(Relaxed) || r.host.locked.load(Relaxed) {
         crate::texevents::object_made(this, &host);
     }
-    let made: Made = (host, twin);
-    let _ = r.host.made.set(made.clone());
+    let _ = r.host.made.set((host, twin));
     // Slots the title wrote with views of it while it had no host copy
     // are made before the next submission runs.
     crate::descriptor::texture_made(this as usize);
-    Some(made)
+    r.host.made.get()
+}
+
+/// The host side of title texture `this`: made now if it is not there and
+/// `make` says so. `None` for buffers and for textures the host refuses.
+fn hosted(this: This, make: bool) -> Option<Made> {
+    hosted_ref(this, make).cloned()
 }
 
 /// A statement of the title's said the memory of texture `resource` written
@@ -1886,6 +1895,7 @@ impl HostTexture {
         HostTexture {
             layouts: std::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
             shape: shape_of(&texture, &desc),
+            view_bounds: (u32::from(desc.MipLevels).max(1), u32::from(desc.DepthOrArraySize).max(1)),
             texture,
             bytes,
             flags: desc.Flags.0 as u32,
@@ -2085,13 +2095,21 @@ pub(crate) fn placed_textures() -> u64 {
 pub(crate) fn host_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    host_resource_with_bounds(this).map(|(r, _)| r)
+}
+
+/// Like [`host_resource`], also returning the host texture's cached
+/// `(MipLevels, DepthOrArraySize)` bounds so callers skip `GetDesc()`.
+pub(crate) fn host_resource_with_bounds<'a>(
+    this: This,
+) -> Option<(&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource, (u32, u32))> {
     if this.is_null() {
         return None;
     }
-    let (host, _) = hosted(this, true)?;
+    let (host, _) = hosted_ref(this, true)?;
     // SAFETY: the resource holds the host copy until the title releases it
     // (lists and slots that name the texture hold it past that).
-    Some(unsafe { &*std::ptr::from_ref(&host.texture) })
+    Some((unsafe { &*std::ptr::from_ref(&host.texture) }, host.view_bounds))
 }
 
 /// A title texture's host copy, shared, for a list to hold.
@@ -2099,7 +2117,7 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     if this.is_null() {
         return None;
     }
-    hosted(this, true).map(|made| made.0)
+    hosted_ref(this, true).map(|made| made.0.clone())
 }
 
 /// A title texture's host copy and twin, made now if this is its first use,
@@ -2139,7 +2157,7 @@ pub(crate) fn host_copy_made(this: This) -> Option<std::sync::Arc<HostTexture>> 
     if this.is_null() {
         return None;
     }
-    hosted(this, false).map(|made| made.0)
+    hosted_ref(this, false).map(|made| made.0.clone())
 }
 
 /// Whether `this` is one of our resources (a pointer the title hands back).
@@ -2470,7 +2488,7 @@ fn new_resource(
         backing,
         host: Hosted {
             made: std::sync::OnceLock::new(),
-            make_lock: std::sync::Mutex::new(()),
+            making: std::sync::Mutex::new(()),
             layout,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.

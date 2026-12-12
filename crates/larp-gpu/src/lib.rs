@@ -41,6 +41,7 @@ pub mod heapfeed;
 #[cfg(feature = "diagnostics")]
 mod passes;
 pub mod pager;
+mod pagetable;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;
@@ -60,9 +61,11 @@ pub mod fsr;
 mod fsrfg;
 mod xefg;
 pub mod capture;
+mod card_pool;
 pub mod console;
 pub mod antilag;
 pub mod copyback;
+mod copyslab;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
 #[cfg(feature = "diagnostics")]
@@ -132,6 +135,7 @@ mod stall;
 pub mod streamed;
 pub mod tablefill;
 mod vmcalls;
+mod viking_drop;
 mod watch;
 pub mod wcheap;
 pub mod wcdemand;

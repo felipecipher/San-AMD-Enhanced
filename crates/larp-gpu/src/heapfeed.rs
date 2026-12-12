@@ -60,6 +60,9 @@ use crate::host::{CopyClass, CopyUp};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
 
+mod keep;
+pub(crate) use keep::keep as keep_upload;
+
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
@@ -650,7 +653,7 @@ pub fn written(address: usize, len: usize, event: Event) {
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
-        match want.make() {
+        match keep::make(want) {
             Some(m) => made = Some(m),
             None => {
                 no_upload_memory();
@@ -710,6 +713,7 @@ pub fn regions(named: &[Region]) {
 /// flip is counted ([`FLIPS`]), and the differing ranges of lists' reads
 /// that are followed far enough are settled ([`Follow::flipped`]).
 pub fn flipped() {
+    keep::sweep();
     #[cfg(feature = "diagnostics")]
     crate::passrec::flip();
     #[cfg(feature = "diagnostics")]
@@ -1928,6 +1932,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
             offset: q.offset,
             at: q.at,
             len: q.len,
+            upload_guard: None,
         })
         .collect();
     host.copy_send(number, &copies);
@@ -1935,7 +1940,9 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     // queue ran behind the copy); an arena's piece by its arena.
     for q in queued {
         if q.arena.is_none() {
-            crate::host::retire(q.buffer);
+            if let Some(buf) = keep::keep(q.buffer, number) {
+                crate::host::retire(buf);
+            }
         }
     }
 }
