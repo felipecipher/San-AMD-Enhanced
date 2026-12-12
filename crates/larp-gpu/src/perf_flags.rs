@@ -183,3 +183,67 @@ pub(crate) fn smart_split() -> bool {
         "resolution-aware indirect split & clamp elision (Loom C53)",
     )
 }
+
+#[inline]
+pub(crate) fn rt_fast_read() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_RT_FAST_READ",
+        "VEH-protected in-place reads for RT build descriptors & packed indices",
+    )
+}
+
+#[inline]
+pub(crate) fn rt_transient_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_RT_TRANSIENT_POOL",
+        "pooled transient UAV buffers for RT instances, decodes & scratch",
+    )
+}
+
+#[inline]
+pub(crate) fn rt_live_chunked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_RT_LIVE_CHUNKED",
+        "incremental 4 MiB bucketed RT Live BLAS snapshot table",
+    )
+}
+
+#[inline]
+pub(crate) fn barriers_sorted_rt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_BARRIERS_SORTED_RT",
+        "sorted/coalesced O(M log K) RT range overlap tracking",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::flag_on;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn unset_or_other_values_leave_the_optimization_on() {
+        assert!(flag_on(None));
+        assert!(flag_on(Some(OsStr::new("1"))));
+        assert!(flag_on(Some(OsStr::new("on"))));
+        assert!(flag_on(Some(OsStr::new(""))));
+    }
+
+    #[test]
+    fn zero_or_off_turn_it_off_even_with_spaces() {
+        for v in ["0", "off", "OFF", "Off", "0 ", " 0", "off ", "\t0\r\n"] {
+            assert!(
+                !flag_on(Some(OsStr::new(v))),
+                "{v:?} should turn the flag off"
+            );
+        }
+    }
+}

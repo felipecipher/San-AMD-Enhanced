@@ -1285,6 +1285,14 @@ pub struct Hooks {
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub first_person: Option<FirstPerson>,
+    /// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, 3c3ed03; via larpcity/larp #3362):
+    /// the jump to where the title turns the last frame's camera towards
+    /// this one when the turn between them is above a rate (~330 deg/s)
+    /// times the frame's time. Motion vectors are derived from that clamped
+    /// camera, so fast turns produce far too short motion vectors and cause
+    /// upscaler/FG ghosting and character breakup. NOPed so fast turns keep
+    /// accurate motion vectors.
+    pub turn_limit: Option<Load>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1996,6 +2004,8 @@ const HOOKS: &[Hooks] = &[Hooks {
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
     }),
+    // ja +326h becomes nops (fast mouse turns keep full motion vectors).
+    turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
 }];
 
 /// The title's first-person view, which no control of its reaches

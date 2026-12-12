@@ -302,12 +302,14 @@ pub(super) fn live_lean() -> Option<Arc<super::Live>> {
     drop(m);
     buffers.sort_unstable_by_key(|r| r.as_raw() as usize);
     let upload = super::upload_live(&table, &offsets);
+    let entries = (table.len() / 2) as u32;
     let live = Arc::new(super::Live {
         table,
         offsets,
+        entries,
         upload,
-        holds: Arc::new(super::Holds { buffers, leases, spans }),
-        ranges: Arc::new(ranges),
+        holds: Arc::new(super::Holds { buffers, leases, spans, chunk_holds: Vec::new() }),
+        ranges: Arc::new(super::LiveRanges::Flat(ranges)),
     });
     super::TABLES.fetch_add(1, Ordering::Relaxed);
     *kept = Some((at, live.clone()));

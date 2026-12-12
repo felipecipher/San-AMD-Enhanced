@@ -301,6 +301,9 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         size: u64,
         alignment: u64,
         heap: usize,
+        /// Console byte span and per-page sub-ranges (`larpcity/larp#1816`).
+        bytes: u64,
+        spans: Vec<([usize; 2], usize, usize)>,
     }
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
     // SAFETY: a plain query into a structure of the size given.
@@ -342,7 +345,21 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),
             )
         };
-        ones.push(One { address, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
+        let first = pages.partition_point(|p| p.0 < address & !(PAGE - 1));
+        let spans = pages[first..]
+            .iter()
+            .take_while(|p| p.0 < m.end)
+            .map(|p| (p.1, address.max(p.0) - p.0, m.end.min(p.0 + PAGE) - p.0))
+            .collect();
+        ones.push(One {
+            address,
+            desc: m.desc,
+            size,
+            alignment,
+            heap: if one_heap { 0 } else { kind(&m.desc) },
+            bytes: (m.end - address) as u64,
+            spans,
+        });
     }
     let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
     for there in by_page.values() {
@@ -352,31 +369,48 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             }
         }
     }
-    // Largest first, each at the lowest offset (0, or the end of one
-    // placed) where everything placed that it would overlap shares a page
-    // with it.
-    let mut order: Vec<usize> = (0..ones.len()).collect();
-    order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
-    let heaps_n = if one_heap { 1 } else { 3 };
-    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
-    let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
-    let mut offsets = vec![0u64; ones.len()];
-    for &i in &order {
-        let one = &ones[i];
-        let there = &mut placed[one.heap];
-        let at = ends[one.heap]
-            .iter()
-            .map(|&end| end.next_multiple_of(one.alignment))
-            .find(|&at| there.iter().all(|&(from, to, j)| to <= at || from >= at + one.size || shares[i][j]))
-            .unwrap_or(0);
-        offsets[i] = at;
-        there.push((at, at + one.size, i));
-        let end = at + one.size;
-        let ends = &mut ends[one.heap];
-        if let Err(spot) = ends.binary_search(&end) {
-            ends.insert(spot, end);
+    // Issue #215 / larpcity #1816 (hasmangreg, ivorycrayon): two alias-pool members
+    // that share a console physical page usually overlap on only part of their bytes,
+    // and the title reads retained bytes from the non-overlapping part even across an
+    // UNDEFINED barrier. Allowing arbitrary host overlap overwrote those bytes and
+    // produced bright red/blue/purple outlines along water edges and silhouettes over
+    // water. Limit host overlap to each pair's common console bytes scaled to host size.
+    let limit_overlap = alias_overlap_limit();
+    let max_overlap: Option<Vec<Vec<u64>>> = if limit_overlap {
+        let mut on_page: HashMap<[usize; 2], Vec<(usize, usize, usize)>> = HashMap::new();
+        for (i, one) in ones.iter().enumerate() {
+            for &(page, lo, hi) in &one.spans {
+                on_page.entry(page).or_default().push((i, lo, hi));
+            }
         }
-    }
+        let mut common = vec![vec![0u64; ones.len()]; ones.len()];
+        for there in on_page.values() {
+            for &(i, a0, a1) in there {
+                for &(j, b0, b1) in there {
+                    if i != j && a1.min(b1) > a0.max(b0) {
+                        common[i][j] += (a1.min(b1) - a0.max(b0)) as u64;
+                    }
+                }
+            }
+        }
+        let mut allowed = vec![vec![0u64; ones.len()]; ones.len()];
+        for i in 0..ones.len() {
+            for j in 0..ones.len() {
+                if shares[i][j] {
+                    allowed[i][j] = allowed_overlap(common[i][j], ones[i].bytes, ones[i].size, ones[j].bytes, ones[j].size);
+                }
+            }
+        }
+        Some(allowed)
+    } else {
+        None
+    };
+    let heaps_n = if one_heap { 1 } else { 3 };
+    let items: Vec<(u64, u64, usize, usize)> = ones
+        .iter()
+        .map(|o| (o.size, o.alignment, o.heap, o.address))
+        .collect();
+    let (offsets, placed, _baseline_held) = pack_alias_heaps(&items, &shares, max_overlap.as_deref(), heaps_n);
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
         [D3D12_HEAP_FLAG_NONE; 3]
     } else {
@@ -441,6 +475,211 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     Ok(Layout { range, placement, heaps, places })
 }
 
+/// Evaluates one deterministic placement `(order, max_overlap_fit)` for
+/// `items = [(size, alignment, heap, tie_key)]` under the strict overlap rule
+/// (`i` and `j` may overlap iff `shares[i][j]` and the overlap does not exceed
+/// `max_overlap[i][j]` when bounded), returning `(offsets, placed, total_heap_bytes)`.
+fn pack_one_order(
+    items: &[(u64, u64, usize, usize)],
+    shares: &[Vec<bool>],
+    max_overlap: Option<&[Vec<u64>]>,
+    heaps_n: usize,
+    order: &[usize],
+    max_overlap_fit: bool,
+) -> (Vec<u64>, Vec<Vec<(u64, u64, usize)>>, u64) {
+    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
+    let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
+    let mut heap_top: Vec<u64> = vec![0; heaps_n];
+    let mut offsets = vec![0u64; items.len()];
+    for &i in order {
+        let (size, alignment, heap, _) = items[i];
+        let there = &mut placed[heap];
+        let cur_top = heap_top[heap];
+        let at = if !max_overlap_fit {
+            ends[heap]
+                .iter()
+                .map(|&end| end.next_multiple_of(alignment))
+                .find(|&at| {
+                    there.iter().all(|&(from, to, j)| {
+                        if to <= at || from >= at + size {
+                            return true;
+                        }
+                        if !shares[i][j] {
+                            return false;
+                        }
+                        match max_overlap {
+                            Some(lim) => to.min(at + size) - from.max(at) <= lim[i][j],
+                            None => true,
+                        }
+                    })
+                })
+                .unwrap_or(0)
+        } else {
+            let mut best: Option<(u64, u64, u64)> = None;
+            let mut last_at = u64::MAX;
+            for &end in &ends[heap] {
+                let at = end.next_multiple_of(alignment);
+                if at == last_at {
+                    continue;
+                }
+                last_at = at;
+                let end_at = at + size;
+                let mut valid = true;
+                let mut overlap = 0u64;
+                for &(from, to, j) in there.iter() {
+                    if to <= at || from >= end_at {
+                        continue;
+                    }
+                    if !shares[i][j] {
+                        valid = false;
+                        break;
+                    }
+                    let ov = to.min(end_at) - from.max(at);
+                    if let Some(lim) = max_overlap
+                        && ov > lim[i][j]
+                    {
+                        valid = false;
+                        break;
+                    }
+                    overlap += ov;
+                }
+                if !valid {
+                    continue;
+                }
+                let new_top = cur_top.max(end_at);
+                let better = match best {
+                    None => true,
+                    Some((b_top, b_ov, b_at)) => {
+                        new_top < b_top
+                            || (new_top == b_top && (overlap > b_ov || (overlap == b_ov && at < b_at)))
+                    }
+                };
+                if better {
+                    best = Some((new_top, overlap, at));
+                }
+            }
+            best.map_or(0, |(_, _, at)| at)
+        };
+        offsets[i] = at;
+        let end = at + size;
+        there.push((at, end, i));
+        heap_top[heap] = heap_top[heap].max(end);
+        let ends = &mut ends[heap];
+        if let Err(spot) = ends.binary_search(&end) {
+            ends.insert(spot, end);
+        }
+    }
+    let total_bytes: u64 = placed
+        .iter()
+        .map(|there| {
+            let top = there
+                .iter()
+                .map(|p| p.1)
+                .max()
+                .unwrap_or(0)
+                .max(PAGE as u64)
+                .next_multiple_of(PAGE as u64);
+            let align = there
+                .iter()
+                .map(|p| items[p.2].1)
+                .max()
+                .unwrap_or(PAGE as u64);
+            top.next_multiple_of(align)
+        })
+        .sum();
+    (offsets, placed, total_bytes)
+}
+
+/// Packs alias-pool members across several fast deterministic orderings and
+/// overlap-fit heuristics, returning the smallest valid layout alongside the
+/// original greedy baseline's total byte size.
+fn pack_alias_heaps(
+    items: &[(u64, u64, usize, usize)],
+    shares: &[Vec<bool>],
+    max_overlap: Option<&[Vec<u64>]>,
+    heaps_n: usize,
+) -> (Vec<u64>, Vec<Vec<(u64, u64, usize)>>, u64) {
+    let n = items.len();
+    let mut size_order: Vec<usize> = (0..n).collect();
+    size_order.sort_by_key(|&i| (std::cmp::Reverse(items[i].0), items[i].3));
+
+    let baseline = pack_one_order(items, shares, max_overlap, heaps_n, &size_order, false);
+    let baseline_bytes = baseline.2;
+    if n <= 2 {
+        return (baseline.0, baseline.1, baseline_bytes);
+    }
+
+    let mut conflict_weight = vec![0u64; n];
+    let mut conflict_degree = vec![0u64; n];
+    let mut sharing_degree = vec![0usize; n];
+    for i in 0..n {
+        let mut cw = 0u64;
+        let mut cd = 0u64;
+        let mut sd = 0usize;
+        for j in 0..n {
+            if i == j || items[i].2 != items[j].2 {
+                continue;
+            }
+            let can_overlap = shares[i][j] && max_overlap.is_none_or(|lim| lim[i][j] > 0);
+            if can_overlap {
+                sd += 1;
+            } else {
+                cw = cw.saturating_add(items[j].0);
+                cd += 1;
+            }
+        }
+        conflict_weight[i] = cw;
+        conflict_degree[i] = cd;
+        sharing_degree[i] = sd;
+    }
+
+    let mut cw_order: Vec<usize> = (0..n).collect();
+    cw_order.sort_by_key(|&i| (std::cmp::Reverse(conflict_weight[i]), std::cmp::Reverse(items[i].0), items[i].3));
+
+    let mut pinned_order: Vec<usize> = (0..n).collect();
+    pinned_order.sort_by_key(|&i| (sharing_degree[i], std::cmp::Reverse(items[i].0), items[i].3));
+
+    let mut prod_order: Vec<usize> = (0..n).collect();
+    prod_order.sort_by_key(|&i| (std::cmp::Reverse(items[i].0.saturating_mul(conflict_degree[i] + 1)), items[i].3));
+
+    let mut best = baseline;
+    for (order, max_ov) in [
+        (&size_order, true),
+        (&cw_order, false),
+        (&cw_order, true),
+        (&pinned_order, false),
+        (&pinned_order, true),
+        (&prod_order, true),
+    ] {
+        let cand = pack_one_order(items, shares, max_overlap, heaps_n, order, max_ov);
+        if cand.2 < best.2 {
+            best = cand;
+        }
+    }
+    (best.0, best.1, baseline_bytes)
+}
+
+/// Whether alias-pool host overlaps are bounded to each pair's common console bytes
+/// (`LARP_ALIAS_OVERLAP_LIMIT`: unset or anything but `0` is on; larpcity #1816).
+fn alias_overlap_limit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_ALIAS_OVERLAP_LIMIT")
+            .is_none_or(|v| v.to_str().map(str::trim) != Some("0"));
+        tracing::info!(on, "alias pool: common-byte overlap limit (LARP_ALIAS_OVERLAP_LIMIT)");
+        on
+    })
+}
+
+/// Maximum host byte overlap allowed between two alias-pool members that share `common`
+/// console bytes, scaled to the smaller of each member's host size fraction.
+fn allowed_overlap(common: u64, bytes_a: u64, size_a: u64, bytes_b: u64, size_b: u64) -> u64 {
+    let scaled = |bytes: u64, size: u64| {
+        (common.min(bytes) as u128 * size as u128 / bytes.max(1) as u128) as u64
+    };
+    scaled(bytes_a, size_a).min(scaled(bytes_b, size_b))
+}
+
 /// The size and alignment of a texture of `desc` made castable to `casts`,
 /// where there are any and the host has the call that says.
 fn castable_info(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC, casts: &[u32]) -> Option<(u64, u64)> {
@@ -495,4 +734,44 @@ pub(crate) fn report() {
         c[BUSY],
         c[NO_HEAP],
     );
+}
+#[cfg(test)]
+mod tests {
+    use super::{PAGE, allowed_overlap, pack_alias_heaps};
+
+    #[test]
+    fn allowed_overlap_scales_common_console_bytes_to_host_size() {
+        assert_eq!(allowed_overlap(1 << 20, 4 << 20, 4 << 20, 2 << 20, 3 << 20), 1 << 20);
+        assert_eq!(allowed_overlap(0, 4 << 20, 4 << 20, 2 << 20, 2 << 20), 0);
+        assert_eq!(allowed_overlap(2 << 20, 4 << 20, 4 << 20, 2 << 20, 2 << 20), 2 << 20);
+    }
+
+    #[test]
+    fn multi_order_packer_respects_sharing_alignment_and_beats_or_matches_greedy() {
+        let m = PAGE as u64;
+        let items = vec![
+            (4 * m, m, 0, 0x1000),
+            (3 * m, m, 0, 0x2000),
+            (3 * m, m, 0, 0x3000),
+            (3 * m, m, 0, 0x4000),
+            (3 * m, m, 0, 0x5000),
+        ];
+        let mut shares = vec![vec![false; 5]; 5];
+        for (a, b) in [(0, 1), (0, 2), (1, 3), (2, 4), (3, 4)] {
+            shares[a][b] = true;
+            shares[b][a] = true;
+        }
+        let (offsets, placed, baseline) = pack_alias_heaps(&items, &shares, None, 1);
+        let packed_top = placed[0].iter().map(|p| p.1).max().unwrap_or(0);
+        assert!(packed_top <= baseline, "packed {packed_top} exceeded baseline {baseline}");
+        for &(a_from, a_to, i) in &placed[0] {
+            assert_eq!(offsets[i], a_from);
+            assert_eq!(a_from % items[i].1, 0);
+            for &(b_from, b_to, j) in &placed[0] {
+                if i != j && a_from < b_to && b_from < a_to {
+                    assert!(shares[i][j], "non-sharing items {i} and {j} overlapped");
+                }
+            }
+        }
+    }
 }
