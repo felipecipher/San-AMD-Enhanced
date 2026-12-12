@@ -2586,6 +2586,11 @@ pub(crate) struct HostList {
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
     /// (`crate::barriers`): cast once when the list is made.
     pub(crate) list7: ID3D12GraphicsCommandList7,
+    /// Buffered title/RT/copy barriers deferred until the next GPU work command
+    /// (Loom C50A/C51/C56/C67A/C67B).
+    pub(crate) pending_barriers: Mutex<crate::barriers::PendingBarriers>,
+    pub(crate) has_pending_barriers: std::sync::atomic::AtomicBool,
+    pub(crate) has_deferred_gfx: std::sync::atomic::AtomicBool,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Copies the list holds (`Deferred::copies_held`), each at the place
@@ -7361,6 +7366,9 @@ impl Host {
             Ok(HostList {
                 list,
                 list7,
+                pending_barriers: Mutex::default(),
+                has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
+                has_deferred_gfx: std::sync::atomic::AtomicBool::new(false),
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
                 scratch: Mutex::default(),
@@ -11673,6 +11681,7 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        crate::barriers::flush(self);
         crate::query::close(self);
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
@@ -11784,6 +11793,9 @@ impl HostList {
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
         self.has_non_state_cmd.store(false, Ordering::Relaxed);
+        self.has_pending_barriers.store(false, Ordering::Relaxed);
+        self.has_deferred_gfx.store(false, Ordering::Relaxed);
+        self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
@@ -14846,6 +14858,7 @@ impl Host {
             match resized {
                 Ok(()) => {
                     (p.width, p.height, p.format, p.buffers) = (width, height, format, wanted_buffers);
+                    crate::indirect::set_output_size(width, height);
                     crate::hdr::apply_swap_chain(&p.swap_chain, format);
                     tracing::info!(
                         width,
@@ -15102,6 +15115,7 @@ impl Host {
                     }
                 }
             };
+            crate::indirect::set_output_size(width, height);
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
